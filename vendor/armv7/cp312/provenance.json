@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "target": "Red Pitaya OS 3.00 build 57 / Ubuntu 24.04 ARMhf",
+  "builder_image": "ubuntu@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8",
+  "architecture": "armv7l",
+  "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+  "numpy": "2.4.1",
+  "numpy_origin": "Copied unchanged from replacement board rp-f0fc56; linked to Ubuntu OpenBLAS",
+  "cython": "3.0.11",
+  "h5py": "3.16.0",
+  "hdf5": "1.10.10",
+  "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "cflags": "-O2 -g0",
+  "source": {
+    "filename": "h5py-3.16.0.tar.gz",
+    "url": "https://files.pythonhosted.org/packages/db/33/acd0ce6863b6c0d7735007df01815403f5589a21ff8c2e1ee2587a38f548/h5py-3.16.0.tar.gz",
+    "sha256": "a0dbaad796840ccaa67a4c144a0d0c8080073c34c76d5a6941d6818678ef2738"
+  }
+}

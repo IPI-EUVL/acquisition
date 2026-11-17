@@ -26,13 +26,14 @@ class PipelineConfig:
     persistence_queue_capacity: int = 8
     capture_poll_seconds: float = 0.001
     drain_timeout_seconds: float = 10.0
+    startup_timeout_seconds: float = 20.0
 
     def __post_init__(self) -> None:
         for name in ("capture_queue_capacity", "persistence_queue_capacity"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer.")
-        for name in ("capture_poll_seconds", "drain_timeout_seconds"):
+        for name in ("capture_poll_seconds", "drain_timeout_seconds", "startup_timeout_seconds"):
             value = getattr(self, name)
             if (
                 isinstance(value, bool)
@@ -131,6 +132,11 @@ class CapturePipeline:
     def stopping(self) -> bool:
         return self._stop_requested.is_set() and self.engine.active
 
+    @property
+    def cleanup_complete(self) -> bool:
+        """Whether all capture workers and their final notifications have exited."""
+        return not self.engine.active and not any(thread.is_alive() for thread in self._threads)
+
     def start_capture(
         self,
         session_id: UUID | None = None,
@@ -163,7 +169,7 @@ class CapturePipeline:
             for thread in self._threads:
                 thread.start()
 
-        if not self._source_ready.wait(self.config.drain_timeout_seconds):
+        if not self._source_ready.wait(self.config.startup_timeout_seconds):
             reason = "Pulse source did not open before the pipeline start deadline."
             self.request_abort(reason)
             self._wait_for_completion()
@@ -172,6 +178,12 @@ class CapturePipeline:
             self._wait_for_completion()
             error = self._source_open_error
             raise RuntimeError(f"Pulse source failed to open: {type(error).__name__}: {error}") from error
+        with self._state_lock:
+            cancelled = self._stop_requested.is_set() or not self.engine.active
+            reason = self._terminal_reason or "Capture stopped before startup completed."
+        if cancelled:
+            self._wait_for_completion()
+            raise RuntimeError(f"Capture startup was cancelled: {reason}")
         return selected_id
 
     def flush(self) -> SnapshotManifest | None:

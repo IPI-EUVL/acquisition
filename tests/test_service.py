@@ -1,9 +1,11 @@
 import time
 import threading
+import socket
 from collections import deque
 from uuid import uuid4
 
 import numpy as np
+import pytest
 
 import euv_acquisition.service as service_module
 from euv_acquisition.models import CaptureConfig, CapturedPulse
@@ -51,8 +53,9 @@ def _server(
     simulator_controls=None,
     control_queue_capacity=512,
     start=True,
+    source=None,
 ):
-    source = QueuePulseSource(timestamps)
+    source = QueuePulseSource(timestamps) if source is None else source
     store = SnapshotStore(tmp_path / "spool")
     spool = SpoolRepository(tmp_path / "spool", server_boot_id=uuid4())
     engine = CaptureEngine(
@@ -281,6 +284,350 @@ def test_service_watchdog_stops_capture_without_heartbeats(tmp_path) -> None:
         assert status["session"]["state"] == "stopped"
     finally:
         client.close()
+        server.close()
+
+
+class _GatedOpenSource(QueuePulseSource):
+    def __init__(self):
+        super().__init__(())
+        self.open_entered = threading.Event()
+        self.release_open = threading.Event()
+        self.open_calls = 0
+
+    def open(self):
+        self.open_calls += 1
+        self.open_entered.set()
+        if not self.release_open.wait(3):
+            raise TimeoutError("Test did not release source.open")
+        super().open()
+
+
+def _wait_for(predicate, timeout=2):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError("Timed out waiting for test condition")
+        time.sleep(0.005)
+
+
+def _receive_response(connection, request_id):
+    while True:
+        frame = service_module.receive_frame(connection)
+        if frame.get("type") == "response" and frame.get("request_id") == str(request_id):
+            return service_module.validate_response_message(frame)
+
+
+def test_slow_start_keeps_receiving_heartbeats_and_uses_start_deadline(tmp_path) -> None:
+    source = _GatedOpenSource()
+    server = _server(tmp_path, source=source, watchdog=0.08)
+    client = AcquisitionClient(
+        server.control_address, server.artifact_address,
+        timeout_seconds=0.05, start_timeout_seconds=2,
+        heartbeat_interval_seconds=0.01,
+    )
+    client.connect()
+    results = []
+    errors = []
+
+    def start():
+        try:
+            results.append(client.command("start_capture", {"session_id": str(uuid4())}))
+        except Exception as exc:
+            errors.append(exc)
+
+    starter = threading.Thread(target=start)
+    try:
+        starter.start()
+        assert source.open_entered.wait(1)
+        time.sleep(0.25)  # Longer than both the ordinary RPC timeout and watchdog.
+        assert starter.is_alive()
+        assert server.pipeline.active and not server.pipeline.stopping
+        source.release_open.set()
+        starter.join(1)
+        assert not starter.is_alive()
+        assert errors == []
+        assert results[0]["capture_active"] is True
+        client.command("stop_capture")
+    finally:
+        source.release_open.set()
+        client.close()
+        starter.join(1)
+        server.close()
+
+
+def test_missing_heartbeat_during_start_aborts_instead_of_acknowledging_start(tmp_path) -> None:
+    source = _GatedOpenSource()
+    server = _server(tmp_path, source=source, watchdog=0.05)
+    connection = socket.create_connection(server.control_address, timeout=2)
+    request_id = uuid4()
+    try:
+        service_module.send_frame(connection, service_module.command_message(
+            request_id, "start_capture", {"session_id": str(uuid4()), "purpose": "diagnostic"}
+        ))
+        assert source.open_entered.wait(1)
+        _wait_for(lambda: server.pipeline.stopping)
+        source.release_open.set()
+        _, ok, _, error = _receive_response(connection, request_id)
+        assert not ok
+        assert "heartbeat" in error.lower()
+        assert not server.pipeline.active
+        assert source.captured_count == 0
+    finally:
+        source.release_open.set()
+        connection.close()
+        server.close()
+
+
+def test_queued_commands_remain_serialized_while_reader_handles_heartbeats(tmp_path) -> None:
+    source = _GatedOpenSource()
+    server = _server(tmp_path, source=source)
+    connection = socket.create_connection(server.control_address, timeout=2)
+    start_id, status_id = uuid4(), uuid4()
+    try:
+        service_module.send_frame(connection, service_module.command_message(
+            start_id, "start_capture", {"session_id": str(uuid4()), "purpose": "diagnostic"}
+        ))
+        assert source.open_entered.wait(1)
+        service_module.send_frame(connection, service_module.command_message(status_id, "status", {}))
+        service_module.send_frame(connection, service_module.heartbeat_message())
+        # A heartbeat overtakes the queued status, but commands cannot overtake
+        # the pending start or observe it as successfully started prematurely.
+        assert service_module.is_heartbeat(service_module.receive_frame(connection))
+        source.release_open.set()
+        first = service_module.receive_frame(connection)
+        second = service_module.receive_frame(connection)
+        assert service_module.validate_response_message(first)[0] == start_id
+        assert service_module.validate_response_message(second)[0] == status_id
+        assert first["ok"] and second["ok"]
+    finally:
+        source.release_open.set()
+        connection.close()
+        server.close()
+
+
+def test_disconnect_cancels_start_and_discards_queued_commands_before_reconnect(tmp_path) -> None:
+    source = _GatedOpenSource()
+    server = _server(tmp_path, source=source)
+    connection = socket.create_connection(server.control_address, timeout=2)
+    session_id = uuid4()
+    replacement = None
+    try:
+        service_module.send_frame(connection, service_module.command_message(
+            uuid4(), "start_capture", {"session_id": str(session_id), "purpose": "diagnostic"}
+        ))
+        assert source.open_entered.wait(1)
+        # This command must never execute after the current controller disconnects.
+        service_module.send_frame(connection, service_module.command_message(
+            uuid4(), "start_capture", {"session_id": str(uuid4()), "purpose": "diagnostic"}
+        ))
+        connection.shutdown(socket.SHUT_RDWR)
+        connection.close()
+        _wait_for(lambda: server.pipeline.stopping)
+        rejected = socket.create_connection(server.control_address, timeout=2)
+        try:
+            assert service_module.receive_frame(rejected)["type"] == "error"
+        finally:
+            rejected.close()
+        source.release_open.set()
+        _wait_for(lambda: server._control_connection is None)
+        assert not server.pipeline.active
+        assert source.open_calls == 1
+        assert source.captured_count == 0
+        replacement = AcquisitionClient(server.control_address, server.artifact_address)
+        replacement.connect()
+        status = replacement.command("status")
+        assert status["session"]["session_id"] == str(session_id)
+        assert status["session"]["state"] == "stopped"
+        replacement.command("discard_diagnostic_session", {"session_id": str(session_id)})
+        next_session = uuid4()
+        result = replacement.command("start_capture", {"session_id": str(next_session)})
+        assert result["session_id"] == str(next_session)
+        assert source.open_calls == 2
+        replacement.command("stop_capture")
+    finally:
+        source.release_open.set()
+        connection.close()
+        if replacement is not None:
+            replacement.close()
+        server.close()
+
+
+def test_disconnect_before_begin_session_cannot_leave_capture_running(tmp_path, monkeypatch) -> None:
+    source = _GatedOpenSource()
+    server = _server(tmp_path, source=source)
+    connection = socket.create_connection(server.control_address, timeout=2)
+    entered_handler = threading.Event()
+    release_handler = threading.Event()
+    original_handler = server._handle_command
+
+    def delayed_handler(command, payload):
+        if command == "start_capture":
+            entered_handler.set()
+            assert release_handler.wait(3)
+        return original_handler(command, payload)
+
+    monkeypatch.setattr(server, "_handle_command", delayed_handler)
+    try:
+        service_module.send_frame(connection, service_module.command_message(
+            uuid4(), "start_capture", {"session_id": str(uuid4()), "purpose": "diagnostic"}
+        ))
+        assert entered_handler.wait(1)
+        assert not server.pipeline.active
+        connection.shutdown(socket.SHUT_RDWR)
+        connection.close()
+        _wait_for(lambda: server._control_cancelled.is_set())
+        release_handler.set()
+        assert source.open_entered.wait(1)
+        _wait_for(lambda: server.pipeline.stopping)
+        source.release_open.set()
+        _wait_for(lambda: server._control_connection is None)
+        assert not server.pipeline.active
+        assert source.captured_count == 0
+    finally:
+        release_handler.set()
+        source.release_open.set()
+        connection.close()
+        server.close()
+
+
+def test_failed_source_open_returns_error_and_allows_clean_retry(tmp_path) -> None:
+    class FailingOnceSource(QueuePulseSource):
+        def __init__(self):
+            super().__init__(())
+            self.attempts = 0
+
+        def open(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("Startup fixture failed")
+            super().open()
+
+    source = FailingOnceSource()
+    server = _server(tmp_path, source=source)
+    client = AcquisitionClient(server.control_address, server.artifact_address)
+    client.connect()
+    first_id = uuid4()
+    try:
+        with pytest.raises(RuntimeError, match="Startup fixture failed"):
+            client.command("start_capture", {"session_id": str(first_id), "purpose": "diagnostic"})
+        assert not server.pipeline.active
+        client.command("discard_diagnostic_session", {"session_id": str(first_id)})
+        assert client.command("start_capture", {"session_id": str(uuid4())})["capture_active"] is True
+        client.command("stop_capture")
+        assert source.attempts == 2
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.parametrize("origin", ["disconnect", "monitor"])
+def test_old_owner_abort_is_applied_before_ownership_can_be_released(tmp_path, monkeypatch, origin) -> None:
+    class FakeConnection:
+        def shutdown(self, _how):
+            pass
+
+        def close(self):
+            pass
+
+    server = _server(tmp_path, timestamps=(), start=False)
+    old_connection = FakeConnection()
+    server._control_connection = old_connection
+    server._control_generation = 1
+    server._control_cancelled = threading.Event()
+    server._control_worker_done = threading.Event()
+    server._control_worker_done.set()
+    abort_entered = threading.Event()
+    release_abort = threading.Event()
+    release_attempted = threading.Event()
+    release_finished = threading.Event()
+    original_abort = server.pipeline.request_abort
+
+    def gated_abort(reason):
+        abort_entered.set()
+        assert release_abort.wait(3)
+        return original_abort(reason)
+
+    monkeypatch.setattr(server.pipeline, "request_abort", gated_abort)
+    if origin == "monitor":
+        server.engine.begin_session(uuid4())
+        server._control_cancelled.set()
+        server._control_abort_reason = "Old controller disconnected."
+        aborter = threading.Thread(target=server._capture_loop)
+    else:
+        aborter = threading.Thread(target=server._cancel_control, args=(old_connection, 1, "Old controller disconnected."))
+
+    def release_owner():
+        release_attempted.set()
+        server._release_cancelled_control()
+        release_finished.set()
+
+    releaser = threading.Thread(target=release_owner)
+    try:
+        aborter.start()
+        assert abort_entered.wait(1)
+        if origin == "monitor":
+            # Simulate old capture finishing between the monitor's decision and
+            # its abort request. A replacement must still not acquire ownership.
+            server.engine.finalize_session("Old capture finished.")
+        releaser.start()
+        assert release_attempted.wait(1)
+        assert not release_finished.wait(0.1)
+        assert server._control_connection is old_connection
+        server._stop.set()
+        release_abort.set()
+        aborter.join(1)
+        releaser.join(1)
+        assert not aborter.is_alive() and not releaser.is_alive()
+        assert server._control_connection is None
+    finally:
+        server._stop.set()
+        release_abort.set()
+        aborter.join(1)
+        if releaser.ident is not None:
+            releaser.join(1)
+        server.close()
+
+
+def test_owner_is_retained_until_old_terminal_notifications_finish(tmp_path, monkeypatch) -> None:
+    server = _server(tmp_path, timestamps=())
+    client = AcquisitionClient(server.control_address, server.artifact_address)
+    client.connect()
+    callback_entered = threading.Event()
+    release_callback = threading.Event()
+    original_emit = server._emit_update
+    replacement = None
+
+    def gated_emit(update):
+        if update.stop_reason is not None:
+            callback_entered.set()
+            assert release_callback.wait(3)
+        original_emit(update)
+
+    monkeypatch.setattr(server, "_emit_update", gated_emit)
+    try:
+        client.command("start_capture", {"session_id": str(uuid4())})
+        server.pipeline.request_abort("Terminal notification fixture")
+        assert callback_entered.wait(1)
+        assert not server.pipeline.active
+        client.close()
+        _wait_for(lambda: server._control_worker_done.is_set())
+        assert not server.pipeline.cleanup_complete
+        rejected = socket.create_connection(server.control_address, timeout=2)
+        try:
+            assert service_module.receive_frame(rejected)["type"] == "error"
+        finally:
+            rejected.close()
+        release_callback.set()
+        _wait_for(lambda: server._control_connection is None)
+        replacement = AcquisitionClient(server.control_address, server.artifact_address)
+        replacement.connect()
+        assert replacement.command("status")["capture_active"] is False
+        assert replacement._stops.empty()
+    finally:
+        release_callback.set()
+        client.close()
+        if replacement is not None:
+            replacement.close()
         server.close()
 
 

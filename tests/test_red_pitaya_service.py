@@ -45,7 +45,7 @@ def test_red_pitaya_service_builds_hardware_server_without_opening_source(tmp_pa
     assert server.engine.source.requested_capture_mode == "single-shot"
     assert server.engine.source.process_config.cpu == 1
     assert server.engine.source.process_config.realtime_priority == 20
-    assert server.engine.source.process_config.startup_timeout_seconds == 5.0
+    assert server.engine.source.process_config.startup_timeout_seconds == 15.0
     assert server.engine.source.process_config.shutdown_timeout_seconds == 2.0
     assert server.engine.snapshot_store.root == tmp_path
     assert server.engine.spool.root == tmp_path
@@ -57,6 +57,9 @@ def test_red_pitaya_service_builds_hardware_server_without_opening_source(tmp_pa
     assert server.config.artifact_port == 11761
     assert server.config.capture_queue_capacity == 48
     assert server.config.persistence_queue_capacity == 6
+    assert server.config.pipeline_startup_timeout_seconds == 20.0
+    assert server.pipeline.config.startup_timeout_seconds == 20.0
+    assert server.config.controller_watchdog_seconds == 5.0
     assert server._logger is logger
     assert args.log_host == "10.11.13.1"
     assert args.log_port == 11751
@@ -68,10 +71,11 @@ def test_production_unit_pins_legacy_mode_and_pipeline_capacity_budgets() -> Non
     assert 'Environment="EUV_CAPTURE_MODE=legacy-single-shot"' in unit
     assert "--capture-queue-capacity 32" in unit
     assert "--capture-cpu 1 --capture-realtime-priority 20" in unit
-    assert "--capture-process-startup-timeout-seconds 5" in unit
+    assert "--capture-process-startup-timeout-seconds 15" in unit
     assert "--capture-process-shutdown-timeout-seconds 2" in unit
     assert "--persistence-queue-capacity 8" in unit
     assert "--control-queue-capacity 512" in unit
+    assert "--pipeline-startup-timeout-seconds 20" in unit
     assert "--pipeline-drain-timeout-seconds 10" in unit
     assert "--source-id red-pitaya" in unit
     assert "CPUAffinity=0" in unit

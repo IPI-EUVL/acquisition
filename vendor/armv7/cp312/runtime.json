@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "profile": "cp312",
+  "architecture": "armv7l",
+  "python_version": "3.12",
+  "numpy_version": "2.4.1",
+  "h5py_version": "3.16.0",
+  "hdf5_version": "1.10.10",
+  "h5py_wheel": "h5py-3.16.0-cp312-cp312-linux_armv7l.whl"
+}

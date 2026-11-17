@@ -29,10 +29,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--capture-queue-capacity", type=int, default=32)
     parser.add_argument("--capture-cpu", type=int, default=1)
     parser.add_argument("--capture-realtime-priority", type=int, default=20)
-    parser.add_argument("--capture-process-startup-timeout-seconds", type=float, default=5.0)
+    parser.add_argument("--capture-process-startup-timeout-seconds", type=float, default=15.0)
     parser.add_argument("--capture-process-shutdown-timeout-seconds", type=float, default=2.0)
     parser.add_argument("--persistence-queue-capacity", type=int, default=8)
     parser.add_argument("--control-queue-capacity", type=int, default=512)
+    parser.add_argument("--pipeline-startup-timeout-seconds", type=float, default=20.0)
     parser.add_argument("--pipeline-drain-timeout-seconds", type=float, default=10.0)
     parser.add_argument("--source-id", default=RED_PITAYA_SOURCE_ID)
     parser.add_argument("--sample-rate-hz", type=float, default=125_000_000.0)
@@ -110,6 +111,7 @@ def _build_server(args: argparse.Namespace, *, logger=None) -> AcquisitionServer
             capture_queue_capacity=args.capture_queue_capacity,
             persistence_queue_capacity=args.persistence_queue_capacity,
             control_queue_capacity=args.control_queue_capacity,
+            pipeline_startup_timeout_seconds=args.pipeline_startup_timeout_seconds,
             pipeline_drain_timeout_seconds=args.pipeline_drain_timeout_seconds,
         ),
         logger=logger,

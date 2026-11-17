@@ -2,6 +2,9 @@
 param(
     [string]$Target = "euvl-red-pitaya",
     [string]$Python = "python",
+    [ValidateSet("cp310", "cp312")]
+    [string]$RuntimeProfile = "cp312",
+    [switch]$ValidateArtifactsOnly,
     [switch]$RestartService,
     [switch]$ConfirmInstrumentIdle
 )
@@ -15,6 +18,9 @@ $ecsSource = Join-Path $workspaceRoot "ecs"
 $mtEventsSource = Join-Path $workspaceRoot "mt_events"
 $segmentBytesSource = Join-Path $workspaceRoot "segment_bytes"
 $artifactRoot = Join-Path $projectRoot "vendor\armv7"
+if ($RuntimeProfile -eq "cp312") {
+    $artifactRoot = Join-Path $artifactRoot "cp312"
+}
 $serviceUnit = Join-Path $projectRoot "deploy\euv-acquisition.service"
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ("euv-acquisition-deploy-" + [guid]::NewGuid().ToString("N"))
 $wheelRoot = Join-Path $temporaryRoot "wheel"
@@ -53,6 +59,44 @@ function Get-LowerSha256 {
     return (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+function Assert-RuntimeManifest {
+    param(
+        [string]$Root,
+        [string[]]$RequiredFiles
+    )
+
+    $manifestPath = Join-Path $Root "SHA256SUMS"
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw "Runtime checksum manifest is missing: $manifestPath"
+    }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in [IO.File]::ReadAllLines($manifestPath)) {
+        if ($line -notmatch '^([a-fA-F0-9]{64})  ([A-Za-z0-9_.+/-]+)$') {
+            throw "Invalid runtime checksum manifest line: $line"
+        }
+        $expectedHash = $Matches[1]
+        $relativePath = $Matches[2]
+        if ($relativePath.StartsWith('/') -or ($relativePath.Split('/') | Where-Object { $_ -in @('', '.', '..') })) {
+            throw "Unsafe runtime artifact path: $relativePath"
+        }
+        if (-not $seen.Add($relativePath)) {
+            throw "Duplicate runtime artifact path: $relativePath"
+        }
+        $artifactPath = Join-Path $Root $relativePath
+        if (-not (Test-Path -LiteralPath $artifactPath -PathType Leaf)) {
+            throw "Runtime artifact is missing: $relativePath"
+        }
+        if ((Get-LowerSha256 -Path $artifactPath) -ne $expectedHash.ToLowerInvariant()) {
+            throw "Runtime artifact checksum mismatch: $relativePath"
+        }
+    }
+    foreach ($relativePath in $RequiredFiles) {
+        if (-not $seen.Contains($relativePath)) {
+            throw "Runtime manifest does not cover required artifact: $relativePath"
+        }
+    }
+}
+
 function Write-Utf8LfText {
     param(
         [string]$Path,
@@ -84,13 +128,33 @@ if (-not (Test-Path $serviceUnit -PathType Leaf)) {
 if (-not (Test-Path $artifactRoot -PathType Container)) {
     throw "ARMv7 artifact directory does not exist: $artifactRoot"
 }
-foreach ($sourcePath in @($ecsSource, $mtEventsSource, $segmentBytesSource)) {
-    if (-not (Test-Path (Join-Path $sourcePath "pyproject.toml") -PathType Leaf)) {
-        throw "Required workspace dependency source does not exist: $sourcePath"
+$runtimeMetadataPath = Join-Path $artifactRoot "runtime.json"
+if (-not (Test-Path -LiteralPath $runtimeMetadataPath -PathType Leaf)) {
+    throw "Runtime metadata is missing: $runtimeMetadataPath"
+}
+$runtime = Get-Content -LiteralPath $runtimeMetadataPath -Raw | ConvertFrom-Json
+$expectedFields = @("schema_version", "profile", "architecture", "python_version", "numpy_version", "h5py_version", "hdf5_version", "h5py_wheel")
+$actualFields = @($runtime.PSObject.Properties.Name)
+if (@(Compare-Object ($expectedFields | Sort-Object) ($actualFields | Sort-Object)).Count -ne 0) {
+    throw "Runtime metadata contains missing or unknown fields."
+}
+if ($runtime.schema_version -ne 1 -or $runtime.profile -ne $RuntimeProfile -or $runtime.architecture -ne "armv7l") {
+    throw "Runtime metadata does not match the requested ARMv7 profile."
+}
+$expectedPython = if ($RuntimeProfile -eq "cp312") { "3.12" } else { "3.10" }
+if ($runtime.python_version -ne $expectedPython) {
+    throw "Runtime profile $RuntimeProfile must target Python $expectedPython."
+}
+foreach ($field in @("numpy_version", "h5py_version", "hdf5_version")) {
+    if ($runtime.$field -notmatch '^\d+\.\d+\.\d+$') {
+        throw "Invalid runtime version in field '$field'."
     }
 }
-
-$h5pyWheel = Get-SingleFile $artifactRoot "h5py-3.11.0-cp310-cp310-linux_armv7l.whl" "h5py wheel"
+$expectedWheel = "h5py-$($runtime.h5py_version)-$RuntimeProfile-$RuntimeProfile-linux_armv7l.whl"
+if ($runtime.h5py_wheel -ne $expectedWheel) {
+    throw "Runtime wheel name does not match its version, Python ABI, and architecture."
+}
+$h5pyWheel = Get-SingleFile $artifactRoot $expectedWheel "h5py wheel"
 $runtimeRoot = Join-Path $artifactRoot "hdf5-runtime"
 $runtimeNames = @(
     "libaec.so.0",
@@ -102,6 +166,17 @@ foreach ($runtimeName in $runtimeNames) {
     $runtimePath = Join-Path $runtimeRoot $runtimeName
     if (-not (Test-Path $runtimePath -PathType Leaf)) {
         throw "Required HDF5 runtime library does not exist: $runtimePath"
+    }
+}
+
+Assert-RuntimeManifest -Root $artifactRoot -RequiredFiles (@("runtime.json", $h5pyWheel.Name) + @($runtimeNames | ForEach-Object { "hdf5-runtime/$_" }))
+if ($ValidateArtifactsOnly) {
+    Write-Output "Runtime artifacts verified: $RuntimeProfile (Python $($runtime.python_version), NumPy $($runtime.numpy_version), h5py $($runtime.h5py_version), HDF5 $($runtime.hdf5_version))."
+    return
+}
+foreach ($sourcePath in @($ecsSource, $mtEventsSource, $segmentBytesSource)) {
+    if (-not (Test-Path (Join-Path $sourcePath "pyproject.toml") -PathType Leaf)) {
+        throw "Required workspace dependency source does not exist: $sourcePath"
     }
 }
 
@@ -120,16 +195,13 @@ try {
 
     $applicationVersion = $Matches.Version
     $applicationHash = Get-LowerSha256 -Path $applicationWheel.FullName
-    $releaseId = "$applicationVersion-$($applicationHash.Substring(0, 12))"
-    if ($releaseId -notmatch '^[A-Za-z0-9._+-]+$') {
-        throw "Generated release ID contains unsupported characters: $releaseId"
-    }
-
     Copy-Item $applicationWheel.FullName $bundleRoot
     Copy-Item $ecsWheel.FullName $bundleRoot
     Copy-Item $mtEventsWheel.FullName $bundleRoot
     Copy-Item $segmentBytesWheel.FullName $bundleRoot
     Copy-Item $h5pyWheel.FullName $bundleRoot
+    Write-Utf8LfText (Join-Path $bundleRoot "runtime.json") ([IO.File]::ReadAllText($runtimeMetadataPath))
+    Write-Utf8LfText (Join-Path $bundleRoot "RUNTIME-SHA256SUMS") ([IO.File]::ReadAllText((Join-Path $artifactRoot "SHA256SUMS")))
     Write-Utf8LfText (Join-Path $bundleRoot "euv-acquisition.service") ([IO.File]::ReadAllText($serviceUnit))
     $bundleRuntimeRoot = Join-Path $bundleRoot "lib"
     New-Item -ItemType Directory -Path $bundleRuntimeRoot | Out-Null
@@ -137,10 +209,35 @@ try {
         Copy-Item (Join-Path $runtimeRoot $runtimeName) $bundleRuntimeRoot
     }
 
+    # Identity covers every payload input, not just the acquisition wheel.
+    $payloadLines = @(
+        Get-ChildItem $bundleRoot -Recurse -File | Sort-Object FullName | ForEach-Object {
+            $relativePath = $_.FullName.Substring($bundleRoot.Length + 1).Replace('\', '/')
+            "$(Get-LowerSha256 -Path $_.FullName)  $relativePath"
+        }
+    )
+    $payloadBytes = [Text.Encoding]::UTF8.GetBytes(($payloadLines -join "`n") + "`n")
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try {
+        $payloadHash = ([BitConverter]::ToString($hasher.ComputeHash($payloadBytes))).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $hasher.Dispose()
+    }
+    $releaseId = "$applicationVersion-$RuntimeProfile-$($payloadHash.Substring(0, 12))"
+    if ($releaseId -notmatch '^[A-Za-z0-9._+-]+$') {
+        throw "Generated release ID contains unsupported characters: $releaseId"
+    }
+
     $releaseMetadata = @(
         "release_id=$releaseId",
         "application_version=$applicationVersion",
         "application_sha256=$applicationHash",
+        "runtime_profile=$RuntimeProfile",
+        "payload_sha256=$payloadHash",
+        "python_version=$($runtime.python_version)",
+        "numpy_version=$($runtime.numpy_version)",
+        "h5py_version=$($runtime.h5py_version)",
+        "hdf5_version=$($runtime.hdf5_version)",
         "ipi_ecs_sha256=$(Get-LowerSha256 -Path $ecsWheel.FullName)",
         "mt_events_sha256=$(Get-LowerSha256 -Path $mtEventsWheel.FullName)",
         "segment_bytes_sha256=$(Get-LowerSha256 -Path $segmentBytesWheel.FullName)",
@@ -193,6 +290,11 @@ try {
     $remoteScript = @'
 set -euo pipefail
 
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Deployment requires an SSH account with root privileges." >&2
+    exit 1
+fi
+
 archive=$1
 stage=$2
 release_id=$3
@@ -216,11 +318,32 @@ tar -xzf "$archive" -C "$stage"
 cd "$stage"
 printf '%s  %s\n' "$bundle_manifest_sha256" SHA256SUMS | sha256sum --check
 sha256sum --check SHA256SUMS
+
+# Fail on image/ABI mismatch before installing any release packages.
+PYTHONPATH=/opt/redpitaya/lib/python /usr/bin/python3 - <<'PY'
+import json
+import pathlib
+import platform
+import sys
+import numpy as np
+import rp
+import _rp_py
+
+runtime = json.loads(pathlib.Path('runtime.json').read_text())
+expected_python = tuple(int(part) for part in runtime['python_version'].split('.'))
+assert sys.version_info[:2] == expected_python, (sys.version, runtime)
+assert platform.machine() == runtime['architecture'], platform.machine()
+assert np.__version__ == runtime['numpy_version'], np.__version__
+assert pathlib.Path(rp.__file__).resolve().is_relative_to('/opt/redpitaya/lib/python')
+assert pathlib.Path(_rp_py.__file__).resolve().is_relative_to('/opt/redpitaya/lib/python')
+print('image_preflight_ok')
+PY
+
 grep -Fqx 'Environment="EUV_CAPTURE_MODE=legacy-single-shot"' euv-acquisition.service
 grep -Fq -- '--capture-queue-capacity 32' euv-acquisition.service
-grep -Fq -- '--persistence-queue-capacity 8 --control-queue-capacity 512 --pipeline-drain-timeout-seconds 10' euv-acquisition.service
+grep -Fq -- '--persistence-queue-capacity 8 --control-queue-capacity 512 --pipeline-startup-timeout-seconds 20 --pipeline-drain-timeout-seconds 10' euv-acquisition.service
 grep -Fq -- '--capture-cpu 1 --capture-realtime-priority 20' euv-acquisition.service
-grep -Fq -- '--capture-process-startup-timeout-seconds 5 --capture-process-shutdown-timeout-seconds 2' euv-acquisition.service
+grep -Fq -- '--capture-process-startup-timeout-seconds 15 --capture-process-shutdown-timeout-seconds 2' euv-acquisition.service
 grep -Fqx 'CPUAffinity=0' euv-acquisition.service
 grep -Fqx 'LimitRTPRIO=20' euv-acquisition.service
 grep -Fqx 'RestrictRealtime=no' euv-acquisition.service
@@ -240,20 +363,22 @@ else
     ecs_wheel=$(find "$stage" -maxdepth 1 -type f -name 'ipi_ecs-*.whl' -print -quit)
     mt_events_wheel=$(find "$stage" -maxdepth 1 -type f -name 'mt_events-*.whl' -print -quit)
     segment_bytes_wheel=$(find "$stage" -maxdepth 1 -type f -name 'segment_bytes-*.whl' -print -quit)
-    h5py_wheel=$(find "$stage" -maxdepth 1 -type f -name 'h5py-3.11.0-cp310-cp310-linux_armv7l.whl' -print -quit)
+    h5py_wheel="$stage/$(/usr/bin/python3 -c 'import json; print(json.load(open("runtime.json"))["h5py_wheel"])')"
     test -n "$application_wheel"
     test -n "$ecs_wheel"
     test -n "$mt_events_wheel"
     test -n "$segment_bytes_wheel"
-    test -n "$h5py_wheel"
+    test -f "$h5py_wheel"
     /usr/bin/python3 -m pip install --no-index --no-deps --target "$temporary_release/python" "$application_wheel" "$ecs_wheel" "$mt_events_wheel" "$segment_bytes_wheel" "$h5py_wheel"
     install -m 0644 "$stage"/lib/*.so.* "$temporary_release/lib/"
 
     RELEASE_PYTHON_ROOT="$temporary_release/python" \
+    RUNTIME_METADATA="$stage/runtime.json" \
     PYTHONPATH="$temporary_release/python:/opt/redpitaya/lib/python" \
     LD_LIBRARY_PATH="$temporary_release/lib" \
     /usr/bin/python3 - <<'PY'
 import os
+import json
 import pathlib
 import sys
 import tempfile
@@ -270,10 +395,12 @@ from ipi_ecs.dds.client import DDSClient
 from ipi_ecs.logging.client import LogClient
 
 release_python_root = pathlib.Path(os.environ["RELEASE_PYTHON_ROOT"]).resolve()
-assert sys.version_info[:2] == (3, 10), sys.version
-assert np.__version__ == "2.2.5", np.__version__
-assert h5py.__version__ == "3.11.0", h5py.__version__
-assert h5py.version.hdf5_version == "1.10.7", h5py.version.hdf5_version
+runtime = json.loads(pathlib.Path(os.environ["RUNTIME_METADATA"]).read_text())
+assert sys.version_info[:2] == tuple(int(part) for part in runtime["python_version"].split('.')), sys.version
+assert np.__version__ == runtime["numpy_version"], np.__version__
+assert h5py.__version__ == runtime["h5py_version"], h5py.__version__
+assert h5py.version.hdf5_version == runtime["hdf5_version"], h5py.version.hdf5_version
+assert pathlib.Path(h5py.__file__).resolve().is_relative_to(release_python_root)
 assert pathlib.Path(rp.__file__).resolve().is_relative_to("/opt/redpitaya/lib/python")
 assert pathlib.Path(_rp_py.__file__).resolve().is_relative_to("/opt/redpitaya/lib/python")
 assert pathlib.Path(segment_bytes.__file__).resolve().is_relative_to(release_python_root)
@@ -305,6 +432,7 @@ with tempfile.TemporaryDirectory(prefix="euv-acquisition-config-") as spool:
         "--capture-queue-capacity", "32",
         "--persistence-queue-capacity", "8",
         "--control-queue-capacity", "512",
+        "--pipeline-startup-timeout-seconds", "20",
         "--pipeline-drain-timeout-seconds", "10",
     ])
     server = red_pitaya_service._build_server(args)
@@ -312,11 +440,12 @@ with tempfile.TemporaryDirectory(prefix="euv-acquisition-config-") as spool:
     assert server.engine.source.requested_capture_mode == "legacy-single-shot"
     assert server.engine.source.process_config.cpu == 1
     assert server.engine.source.process_config.realtime_priority == 20
-    assert server.engine.source.process_config.startup_timeout_seconds == 5.0
+    assert server.engine.source.process_config.startup_timeout_seconds == 15.0
     assert server.engine.source.process_config.shutdown_timeout_seconds == 2.0
     assert server.config.capture_queue_capacity == 32
     assert server.config.persistence_queue_capacity == 8
     assert server.config.control_queue_capacity == 512
+    assert server.config.pipeline_startup_timeout_seconds == 20.0
     assert server.config.pipeline_drain_timeout_seconds == 10.0
 assert SimulatorFaultControls().status_value()["pll_locked"] is True
 assert TCPClientSocket is not None
@@ -357,7 +486,7 @@ def main() -> None:
         process_config=CaptureProcessConfig(
             cpu=1,
             realtime_priority=20,
-            startup_timeout_seconds=5.0,
+            startup_timeout_seconds=15.0,
             shutdown_timeout_seconds=2.0,
         ),
     )
@@ -391,6 +520,7 @@ rm -f "$stage/capture_process_preflight.py"
 
     printf '%s\n' "$bundle_manifest_sha256" > "$temporary_release/.bundle-sha256"
     cp "$stage/RELEASE" "$temporary_release/RELEASE"
+    cp "$stage/runtime.json" "$temporary_release/runtime.json"
     find "$temporary_release" -type f -exec chmod a-w {} +
     find "$temporary_release" -type d -exec chmod 0555 {} +
     mv "$temporary_release" "$release_path"
@@ -413,12 +543,68 @@ install -m 0644 "$stage/euv-acquisition.service" "/etc/systemd/system/$unit_name
 systemctl daemon-reload
 systemctl enable "$unit_name" >/dev/null
 
+service_ready() {
+    local previous_pid=0
+    local stable_checks=0
+    local pid=0
+    local attempt
+    for attempt in {1..20}; do
+        pid=$(systemctl show "$unit_name" -p MainPID --value)
+        if systemctl is-active --quiet "$unit_name" && [ "${pid:-0}" -gt 0 ] &&
+            /usr/bin/python3 - "$pid" <<'PY'
+import os
+import pathlib
+import sys
+
+# Inspect ownership instead of occupying the service's sole controller slot.
+pid = int(sys.argv[1])
+try:
+    sockets = set()
+    for descriptor in pathlib.Path(f'/proc/{pid}/fd').iterdir():
+        try:
+            sockets.add(os.readlink(descriptor))
+        except FileNotFoundError:
+            pass
+    listening = set()
+    for table in ('/proc/net/tcp', '/proc/net/tcp6'):
+        path = pathlib.Path(table)
+        if not path.exists():
+            continue
+        for line in path.read_text().splitlines()[1:]:
+            fields = line.split()
+            if fields[3] == '0A' and f'socket:[{fields[9]}]' in sockets:
+                listening.add(int(fields[1].rsplit(':', 1)[1], 16))
+    sys.exit(0 if {11760, 11761}.issubset(listening) else 1)
+except (FileNotFoundError, ProcessLookupError):
+    sys.exit(1)
+PY
+        then
+            if [ "$pid" = "$previous_pid" ]; then
+                stable_checks=$((stable_checks + 1))
+            else
+                stable_checks=1
+            fi
+            if [ "$stable_checks" -ge 3 ]; then
+                echo "service_readiness_ok pid=$pid"
+                return 0
+            fi
+        else
+            stable_checks=0
+        fi
+        previous_pid=$pid
+        sleep 1
+    done
+    echo "Service did not retain both acquisition listeners under a stable MainPID." >&2
+    return 1
+}
+
 if [ "$activation" = restart ]; then
-    if ! systemctl restart "$unit_name" || ! systemctl is-active --quiet "$unit_name"; then
+    if ! systemctl restart "$unit_name" || ! service_ready; then
         echo "The new release failed to start; restoring the previous release." >&2
         if [ "$had_previous_unit" = true ]; then
             install -m 0644 "$previous_unit" "/etc/systemd/system/$unit_name"
         else
+            systemctl disable "$unit_name" >/dev/null 2>&1 || true
             rm -f "/etc/systemd/system/$unit_name"
         fi
         systemctl daemon-reload
@@ -426,7 +612,7 @@ if [ "$activation" = restart ]; then
             rollback_link=$application_root/.current.rollback.$$.tmp
             ln -s "$previous_release" "$rollback_link"
             mv -Tf "$rollback_link" "$current_link"
-            if ! systemctl restart "$unit_name" || ! systemctl is-active --quiet "$unit_name"; then
+            if ! systemctl restart "$unit_name" || ! service_ready; then
                 echo "Rollback failed to restore the previous service; manual recovery is required." >&2
             fi
         else
@@ -459,5 +645,12 @@ finally {
     if ($remoteArchiveUploaded) {
         & ssh.exe -o BatchMode=yes -o ConnectTimeout=5 $Target "rm -f -- '$remoteArchive'; rm -rf -- '$remoteStage'" 2>$null
     }
-    Remove-Item $temporaryRoot -Recurse -Force -ErrorAction SilentlyContinue
+    # Never recursively remove an unchecked or unexpectedly resolved path.
+    $resolvedTemporaryRoot = [IO.Path]::GetFullPath($temporaryRoot)
+    $expectedTemporaryParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/')
+    if ((Split-Path $resolvedTemporaryRoot -Parent).TrimEnd('\', '/') -ne $expectedTemporaryParent -or
+        (Split-Path $resolvedTemporaryRoot -Leaf) -notmatch '^euv-acquisition-deploy-[a-f0-9]{32}$') {
+        throw "Refusing cleanup of unexpected temporary path: $resolvedTemporaryRoot"
+    }
+    Remove-Item -LiteralPath $resolvedTemporaryRoot -Recurse -Force -ErrorAction SilentlyContinue
 }

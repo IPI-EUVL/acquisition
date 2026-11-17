@@ -99,23 +99,59 @@ The hardware server is exposed as `euv-acquisition-red-pitaya`. Its default capt
 
 The production unit is `deploy/euv-acquisition.service`. It listens on ports 11760 and 11761, stores recoverable HDF5 snapshots under `/var/lib/euv-acquisition/spool`, and sends structured events to the central ECS logger at `10.11.13.1:11751`. Every message is also written to journald, and acquisition continues if central logging is unavailable. The service, analysis, persistence, and network threads are confined to CPU 0. A spawned process owns the Red Pitaya API on CPU 1 under `SCHED_FIFO` priority 20 and forwards captured pulses through a bounded 32-pulse queue. Capture startup fails if affinity or realtime scheduling cannot be established; it never silently falls back to the shared process. Stop signals go to the parent first so it can drain captured IPC data and release the Red Pitaya API before systemd terminates remaining processes. The verified worker PID, CPU, scheduler, and priority are included in `pipeline_metrics.capture_worker`.
 
-The unit explicitly pins `legacy-single-shot`, capture/persistence/control queue capacities of 32/8/512, a 10-second pipeline drain deadline, and a 30-second systemd stop deadline. A validated site override may select `single-shot` as described below.
+The unit explicitly pins `legacy-single-shot`, capture/persistence/control queue capacities of 32/8/512, a 15-second capture-worker startup deadline, a 20-second pipeline startup deadline, a 10-second pipeline drain deadline, and a 30-second systemd stop deadline. A validated site override may select `single-shot` as described below.
 
-From the Windows workspace, deploy a new immutable release without interrupting a running service:
+### Capture startup and controller updates
+
+Startup has separate deadlines for worker initialization, pipeline readiness, and the controller's command response:
+
+| Operation | Deadline or interval | Configuration |
+| --- | --- | --- |
+| Red Pitaya capture-worker startup | 15 seconds | `--capture-process-startup-timeout-seconds` |
+| Pipeline source startup | 20 seconds | `--pipeline-startup-timeout-seconds` |
+| Client `start_capture` response | 35 seconds | `AcquisitionClient.start_timeout_seconds` |
+| Other client command responses | 5 seconds | `AcquisitionClient.timeout_seconds` |
+| Heartbeats while a command is pending | 1 second | `AcquisitionClient.heartbeat_interval_seconds` |
+| Controller inactivity watchdog | 5 seconds | `ServiceConfig.controller_watchdog_seconds` |
+| Pipeline draining after stop or failure | 10 seconds | `--pipeline-drain-timeout-seconds` |
+
+The client sends heartbeats while it waits for a command response. The server receives them independently of its serialized command worker, including while the ADC source opens. The five-second watchdog remains active throughout startup and capture. A missing heartbeat or controller disconnect cancels capture; a cancelled startup returns an error after cleanup. The 35-second start response deadline allows the 20-second pipeline startup wait and subsequent bounded draining to complete. A replacement controller is accepted only after the previous command worker and capture workers have finished cleanup.
+
+Deploy this change to both the board service and the process-computer client. On the process computer, `ipi-euv-acquisition` is installed in editable mode from `C:\euvl\euv-acq` in the Python 3.14 environment used by chamber control. Update that checkout with the matching acquisition package source, then restart the **EUV Acquisition Controller** while capture is idle so it imports the revised client. Source-file changes are read from the editable checkout on restart; package installation or import checks must use that same Python 3.14 environment. The board continues to use its separate CPython 3.12 runtime profile.
+
+Focused regression tests cover a healthy startup longer than the ordinary command timeout and watchdog interval, heartbeat loss and disconnect during startup, failed-open retry, and ownership retention through final capture notifications. These tests exercise the startup control flow with simulated sources; the physical 95 Hz capture evidence below records the earlier release.
+Validation of the revised startup path on 2026-11-16 passed 114 tests in the Python 3.12 / NumPy 2.4.1 / h5py 3.16 compatibility environment, plus all seven Windows deployment-tool checks. On the replacement ARM board, a separate simulated worker with an injected six-second `open()` delay completed startup in 10.539 seconds while the normal five-second controller watchdog remained enabled. All 49 accepted pulses were analyzed, persisted, and reported, and flush/stop completed without a terminal error. That native test did not initialize ADC hardware; validation through the updated process-computer controller is a separate acceptance step.
+
+Deployment selects a runtime profile explicitly; `cp312` is the default for the replacement board:
+
+| Profile | Board image and Python | Existing board NumPy | Bundled h5py / HDF5 | Artifacts |
+| --- | --- | --- | --- | --- |
+| `cp312` (default) | Ubuntu 24.04 ARMv7, CPython 3.12 | 2.4.1 | 3.16.0 / 1.10.10 | `vendor/armv7/cp312` |
+| `cp310` | Ubuntu 22.04 ARMv7, CPython 3.10 | 2.2.5 | 3.11.0 / 1.10.7 | `vendor/armv7` |
+
+The profile must match the installed board image. Deployment preserves the board's NumPy and vendor Red Pitaya Python bindings; h5py and the HDF5 runtime are installed inside the immutable release. See [runtime provenance](vendor/armv7/README.md) and the [CPython 3.12 build procedure](vendor/armv7/cp312/README.md). A profile's presence is not evidence of completed hardware acceptance.
+
+From the repository root on Windows, select a Python 3.10 or newer build interpreter explicitly. The workstation's default `python` may be too old. For example:
 
 ```powershell
-.\scripts\deploy_red_pitaya.ps1
+$deployPython = 'C:\Users\alpdo\AppData\Local\Python\pythoncore-3.13-64\python.exe'
+.\scripts\deploy_red_pitaya.ps1 -Python $deployPython -RuntimeProfile cp312 -ValidateArtifactsOnly
+.\scripts\deploy_red_pitaya.ps1 -Python $deployPython -RuntimeProfile cp312
 ```
 
-The script builds the application wheel, verifies and uploads the checked-in ARMv7 h5py/HDF5 runtime from `vendor/armv7`, validates the release on the board, atomically updates `/opt/euv-acquisition/current`, and enables the systemd unit. Its remote preflight verifies checksums, the systemd unit, CPython 3.10, NumPy/HDF5 versions, HDF5 round-trip storage, production argument wiring, and the legacy Red Pitaya API symbols. It does not call `rp_Init`, open the ADC, or restart the service.
+`-ValidateArtifactsOnly` checks the local runtime metadata, wheel identity, required libraries, and checksums without building or contacting the board. It fails if the selected artifact set is missing or incomplete. Use `-RuntimeProfile cp310` for the older image; the original artifacts remain separate.
 
-Deployment deliberately leaves the running service untouched by default. Confirm that no exposure or diagnostic capture is active before using the restart option. For the initial installation, or after that idle check, deploy and activate the release with:
+A normal deployment builds the application and workspace dependency wheels, verifies and uploads the selected runtime, checks the board's architecture, Python, NumPy, and vendor API before installing the release, then validates the systemd unit, HDF5 versions and compressed storage round trip, production argument wiring, and isolated worker scheduling. Preflight does not call `rp_Init` or open the ADC. After validation, the script atomically updates `/opt/euv-acquisition/current` and enables the systemd unit. It leaves a running service untouched unless restart is requested.
+
+Confirm that no exposure or diagnostic capture is active before using the restart option. For the initial installation, or after that idle check, deploy and activate with:
 
 ```powershell
-.\scripts\deploy_red_pitaya.ps1 -RestartService -ConfirmInstrumentIdle
+.\scripts\deploy_red_pitaya.ps1 -Python $deployPython -RuntimeProfile cp312 -RestartService -ConfirmInstrumentIdle
 ```
 
-Each release remains under `/opt/euv-acquisition/releases/<version>-<wheel-hash>`. To roll back, repoint `/opt/euv-acquisition/current` to a prior release and restart the unit.
+Activation checks that the service and both listeners remain ready. If activation fails, the script restores the previous release and service unit when available; an initial installation with no previous release is stopped. Read the deployment result and journal before retrying.
+
+Each release remains under `/opt/euv-acquisition/releases/<version>-<profile>-<payload-hash>`. The hash covers the deployment payload, including dependency wheels, runtime artifacts, and service unit. For a manual rollback, select a previously validated release matching the board image, restore its service unit if needed, repoint `/opt/euv-acquisition/current`, and restart while the instrument is idle.
 
 ```bash
 systemctl status euv-acquisition --no-pager
@@ -128,7 +164,7 @@ After activation, verify the pinned mode and bounded queues in Capture Diagnosti
 
 ## Hardware capture modes
 
-`legacy-single-shot` reads the established 16,384-sample acquisition ring and extracts the requested window. It remains the production mode until faster backends pass physical validation.
+`legacy-single-shot` reads the established 16,384-sample acquisition ring and extracts the requested window. It remains the base unit's compatibility default. The replacement board uses an explicit `single-shot` site override, physically validated at 95 Hz on 2026-11-16 as recorded below.
 
 `single-shot` retains trigger-by-trigger rearming but uses `rp_AcqGetDataVNP` to read only the requested window. `axi-continuous` uses the reserved AXI ring, starts acquisition once, and unlocks each completed trigger. `auto` tries AXI, then narrow single-shot, then legacy; the selected mode and fallback reason are visible in pipeline status.
 
@@ -147,7 +183,47 @@ systemctl show euv-acquisition -p Environment --no-pager
 
 Validate `single-shot` before AXI. For each candidate mode, run a diagnostic at the nominal 96 Hz cadence and require sequence continuity, accepted rate consistent with the trigger rate, zero queue overflows, bounded queue high-water marks, no terminal fault, and successful flush/stop artifact transfer. Exercise controller disconnect and service shutdown once to confirm accepted pulses remain in the spool. Do not use `axi-continuous` for an exposure until these gates pass on the physical STEMlab.
 
-To return to the production default, remove only the capture-mode drop-in, reload systemd, and restart while idle:
+### Replacement board: NumPy hardware validation, 2026-11-16
+
+The replacement `rp-f0fc56` now has the persistent site override
+`/etc/systemd/system/euv-acquisition.service.d/capture-mode.conf` selecting
+`EUV_CAPTURE_MODE=single-shot`. The physical validation below used application
+release `0.1.4-cp312-b0e5b9b38a87`; switching its capture backend required no
+acquisition source changes. The base service file and its release checksum
+were unchanged for that validation. Future service deployments preserve the
+site override unless it is explicitly removed.
+
+The physical test used a 190 Hz chopper, giving a 95 Hz laser trigger. Session
+`a85708c1-95ea-4de5-9409-b8920c29a7e4` captured 5,746 pulses over a
+60.465959345-second first-to-last timestamp span: 95.012136783 Hz.
+All 5,746 pulses were accepted, analyzed, persisted, and reported in 24 snapshots.
+Sequence numbers were contiguous from 0 through 5,745. Timestamp intervals
+ranged from 9.258 to 11.954 ms, with zero inferred missed periods and zero
+ambiguous intervals using the configured 95 Hz period and 25% residual tolerance.
+This is timestamp-based evidence, not a hardware pulse-counter measurement.
+
+All retained waveforms were finite float32 arrays with 1,250 samples at 125 MS/s
+and 125 pretrigger samples. Independent baseline and trapezoidal-integral
+recalculation matched the stored analysis; no samples were flagged as clipped.
+Physical analog pulse alignment and calibration were not established by these
+format/integrity checks. The exact 100 Hz input was not tested in this run.
+
+Average hardware read time fell from 5.392 ms in the earlier legacy run to
+0.481 ms; average window copy fell from 9.788 ms to 0.051 ms. Queue high-water
+marks were capture 5/32, capture IPC 4/32, persistence 2/8, and control 5/512.
+There were no queue overflows, fallback, or terminal faults. A mid-run flush
+completed in 0.962 seconds and stop/final transfer in 0.927 seconds. The
+controller returned to idle and the production spool was empty afterward.
+
+The earlier release's initial attempt exceeded the five-second client response
+and heartbeat deadlines and was stopped before capturing pulses. After moving
+diagnostic file monitoring until after worker startup, the retry started in
+4.335 seconds and completed the physical validation above. The revised
+[startup deadlines and heartbeat handling](#capture-startup-and-controller-updates)
+address that startup limitation in the service and client; this earlier
+95 Hz run does not validate those subsequent changes.
+
+To return to the base unit's legacy mode, remove only the capture-mode drop-in, reload systemd, and restart while idle:
 
 ```bash
 rm -f /etc/systemd/system/euv-acquisition.service.d/capture-mode.conf
@@ -164,3 +240,38 @@ EUV_ACQUISITION_ARTIFACT_PORT=11761
 ```
 
 For WAN-only administration, run the systemd commands through `ssh euvl-red-pitaya`. The existing SSH relay exposes only SSH; the capture ports are not exposed to IllinoisNet.
+
+## Replacement board network (2026-11-16)
+
+The replacement STEMlab 125-14 is `rp-f0fc56.local`, MAC
+`00:26:32:f0:fc:56`. Its persistent wired configuration is stored in
+`/etc/systemd/network/wired.network`:
+
+- Address: `10.11.13.50/24`
+- Gateway: `10.11.13.1` (process computer)
+- DNS: `130.126.2.131` (campus resolver)
+- DHCP: disabled; link-local addressing remains enabled for recovery
+
+From the deployment workstation, use `ssh euvl-red-pitaya`. The existing
+process-computer relay at `10.194.210.21:2222` forwards to
+`10.11.13.50:22`; no NAT change was needed for the replacement. The existing
+`id_ed25519_euvl_red_pitaya` public key is authorized on the board. The local
+SSH alias uses `HostKeyAlias rp-f0fc56` with strict host-key checking.
+
+Initial access used the existing `euvl-sample-stage` SSH relay and the board's
+IPv6 link-local address `fe80::226:32ff:fef0:fc56%eth0` as seen from the stage
+computer. Direct workstation SSH, campus DNS, outbound TCP 443, and access to
+the process-computer logger on `10.11.13.1:11751` were verified after applying
+the static configuration. The board was not rebooted during this setup.
+The original network file is retained on the board at
+`/root/euvl-network-backup-20261116/wired.network`.
+
+The replacement runs Red Pitaya OS 3.00 build 57, Ubuntu 24.04.4, ARMv7,
+Python 3.12.3, and NumPy 2.4.1. Use the `cp312` deployment profile for this
+image. The network setup recorded above did not deploy or start acquisition;
+the runtime build, deployment preflight, and hardware acceptance are separate
+validation steps.
+Release `0.1.4-cp312-b0e5b9b38a87` was deployed and enabled on this board on
+2026-11-16 after native tests and a 60-second, 96 Hz simulated acquisition.
+See [the cp312 validation record](vendor/armv7/cp312/README.md#validation-and-deployment-recorded-2026-11-16)
+for results and the remaining physical-capture acceptance boundary.

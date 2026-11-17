@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import queue
 import socket
 import threading
@@ -50,6 +51,7 @@ class ServiceConfig:
     persistence_queue_capacity: int = 8
     control_queue_capacity: int = 512
     pipeline_drain_timeout_seconds: float = 10.0
+    pipeline_startup_timeout_seconds: float = 20.0
 
     def __post_init__(self) -> None:
         for name in ("control_port", "artifact_port"):
@@ -68,10 +70,16 @@ class ServiceConfig:
             "controller_watchdog_seconds",
             "capture_poll_seconds",
             "pipeline_drain_timeout_seconds",
+            "pipeline_startup_timeout_seconds",
         ):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-                raise ValueError(f"{name} must be positive.")
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"{name} must be finite and positive.")
 
 
 @dataclass(frozen=True)
@@ -80,6 +88,13 @@ class _QueuedControlFrame:
     generation: int
     value: dict[str, Any]
     enqueued_at_monotonic_ns: int
+
+
+@dataclass(frozen=True)
+class _QueuedControlCommand:
+    request_id: UUID
+    command: str
+    payload: dict[str, Any]
 
 
 class AcquisitionServer:
@@ -101,6 +116,9 @@ class AcquisitionServer:
         self._control_connection: socket.socket | None = None
         self._control_lock = threading.Lock()
         self._control_generation = 0
+        self._control_cancelled: threading.Event | None = None
+        self._control_worker_done: threading.Event | None = None
+        self._control_abort_reason: str | None = None
         self._control_outbox: queue.Queue[_QueuedControlFrame] = queue.Queue(
             maxsize=config.control_queue_capacity
         )
@@ -111,6 +129,7 @@ class AcquisitionServer:
                 persistence_queue_capacity=config.persistence_queue_capacity,
                 capture_poll_seconds=config.capture_poll_seconds,
                 drain_timeout_seconds=config.pipeline_drain_timeout_seconds,
+                startup_timeout_seconds=config.pipeline_startup_timeout_seconds,
             ),
             emit_update=self._handle_pipeline_update,
         )
@@ -216,6 +235,12 @@ class AcquisitionServer:
                 if active is None:
                     self._control_generation += 1
                     self._control_connection = connection
+                    generation = self._control_generation
+                    cancelled = threading.Event()
+                    worker_done = threading.Event()
+                    self._control_cancelled = cancelled
+                    self._control_worker_done = worker_done
+                    self._control_abort_reason = None
                     self._last_controller_activity = time.monotonic()
                     accepted = True
                 else:
@@ -228,20 +253,71 @@ class AcquisitionServer:
                     connection.close()
                 continue
             self._log(f"Accepted control connection from {_address}.", event="control_connection_accepted", peer=str(_address))
-            thread = threading.Thread(target=self._serve_control, args=(connection,), name="euv-control-client", daemon=True)
+            thread = threading.Thread(
+                target=self._serve_control,
+                args=(connection, generation, cancelled, worker_done),
+                name="euv-control-client",
+                daemon=True,
+            )
             thread.start()
 
-    def _serve_control(self, connection: socket.socket) -> None:
+    def _serve_control(
+        self,
+        connection: socket.socket,
+        generation: int,
+        cancelled: threading.Event,
+        worker_done: threading.Event,
+    ) -> None:
+        # A long source.open() must not prevent receipt of controller heartbeats.
+        # Commands remain serialized and bounded within this connection's owner.
+        commands: queue.Queue[_QueuedControlCommand] = queue.Queue(maxsize=16)
+        worker = threading.Thread(
+            target=self._run_control_commands,
+            args=(connection, generation, cancelled, worker_done, commands),
+            name="euv-control-commands",
+            daemon=True,
+        )
+        worker.start()
         try:
-            while not self._stop.is_set():
+            while not self._stop.is_set() and not cancelled.is_set():
                 message = receive_frame(connection)
                 with self._control_lock:
-                    if self._control_connection is connection:
-                        self._last_controller_activity = time.monotonic()
+                    if self._control_connection is not connection or self._control_generation != generation:
+                        break
+                    self._last_controller_activity = time.monotonic()
                 if is_heartbeat(message):
-                    self._send_control(heartbeat_message())
+                    self._send_control(heartbeat_message(), connection=connection, generation=generation)
                     continue
                 request_id, command, payload = validate_command_message(message)
+                try:
+                    commands.put_nowait(_QueuedControlCommand(request_id, command, payload))
+                except queue.Full:
+                    self._fail_control_transport(
+                        connection, generation, RuntimeError("Control command queue reached its capacity of 16 commands.")
+                    )
+                    break
+        except (ConnectionError, OSError, ValueError) as exc:
+            self._log(
+                f"Control connection ended: {type(exc).__name__}: {exc}",
+                level="WARNING",
+                event="control_connection_ended",
+            )
+        finally:
+            self._cancel_control(connection, generation, "Controlling client disconnected.")
+            self._log("Control connection closed.", event="control_connection_closed")
+
+    def _run_control_commands(self, connection, generation, cancelled, worker_done, commands) -> None:
+        try:
+            while not self._stop.is_set() and not cancelled.is_set():
+                try:
+                    queued = commands.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                with self._control_lock:
+                    current = self._control_connection is connection and self._control_generation == generation
+                if not current or cancelled.is_set():
+                    break
+                request_id, command, payload = queued.request_id, queued.command, queued.payload
                 command_log_level = "DEBUG" if command == "status" else "INFO"
                 self._log(
                     f"Received control command {command} ({request_id}).",
@@ -263,7 +339,11 @@ class AcquisitionServer:
                         request_id=str(request_id),
                         error=error,
                     )
-                    self._send_control(response_message(request_id, ok=False, error=error))
+                    self._send_control(
+                        response_message(request_id, ok=False, error=error),
+                        connection=connection,
+                        generation=generation,
+                    )
                 else:
                     self._log(
                         f"Control command {command} ({request_id}) completed.",
@@ -273,19 +353,64 @@ class AcquisitionServer:
                         request_id=str(request_id),
                         result=result,
                     )
-                    self._send_control(response_message(request_id, ok=True, result=result))
-        except (ConnectionError, OSError, ValueError) as exc:
-            self._log(
-                f"Control connection ended: {type(exc).__name__}: {exc}",
-                level="WARNING",
-                event="control_connection_ended",
+                    self._send_control(
+                        response_message(request_id, ok=True, result=result),
+                        connection=connection,
+                        generation=generation,
+                    )
+        except Exception as exc:
+            self._cancel_control(
+                connection,
+                generation,
+                f"Control command worker failed: {type(exc).__name__}: {exc}",
             )
         finally:
-            with self._control_lock:
-                if self._control_connection is connection:
-                    self._control_connection = None
-            connection.close()
-            self._log("Control connection closed.", event="control_connection_closed")
+            # Retain ownership until the old command and its capture cleanup have
+            # finished. No queued old command or response can reach a new owner.
+            if cancelled.is_set():
+                try:
+                    self.pipeline.abort(self._control_abort_reason or "Controlling client disconnected.")
+                except Exception as exc:
+                    self._log(
+                        f"Disconnected controller cleanup is still pending: {type(exc).__name__}: {exc}",
+                        level="ERROR",
+                        event="control_cleanup_pending",
+                    )
+            worker_done.set()
+            self._release_cancelled_control()
+
+    def _cancel_control(self, connection: socket.socket, generation: int, reason: str) -> bool:
+        with self._control_lock:
+            if self._control_connection is not connection or self._control_generation != generation:
+                return False
+            self._control_generation += 1
+            self._control_abort_reason = reason
+            assert self._control_cancelled is not None
+            self._control_cancelled.set()
+            # This only sets pipeline state/events; it does not emit callbacks.
+            # Keep the owner locked until the abort request is applied so it
+            # cannot arrive after ownership has moved to another controller.
+            self.pipeline.request_abort(reason)
+        try:
+            connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        connection.close()
+        return True
+
+    def _release_cancelled_control(self) -> None:
+        with self._control_lock:
+            if (
+                self._control_cancelled is not None
+                and self._control_cancelled.is_set()
+                and self._control_worker_done is not None
+                and self._control_worker_done.is_set()
+                and self.pipeline.cleanup_complete
+            ):
+                self._control_connection = None
+                self._control_cancelled = None
+                self._control_worker_done = None
+                self._control_abort_reason = None
 
     def _write_control(self) -> None:
         while not self._stop.is_set() or not self._control_outbox.empty():
@@ -379,29 +504,44 @@ class AcquisitionServer:
 
     def _capture_loop(self) -> None:
         while not self._stop.is_set():
+            watchdog_inactive_for = None
             if self.pipeline.active and not self.pipeline.stopping:
+                owner = None
+                owner_generation = None
                 try:
                     with self._control_lock:
+                        owner = self._control_connection
+                        owner_generation = self._control_generation
                         inactive_for = time.monotonic() - self._last_controller_activity
-                    if inactive_for >= self.config.controller_watchdog_seconds:
-                        self._log(
-                            f"Aborting capture because the controlling client heartbeat was stale for {inactive_for:.3f}s.",
-                            level="ERROR",
-                            event="capture_watchdog_timeout",
-                            inactive_seconds=inactive_for,
-                        )
-                        self.pipeline.request_abort("Controlling client heartbeat timed out.")
+                        cancelled = self._control_cancelled is not None and self._control_cancelled.is_set()
+                        abort_reason = self._control_abort_reason
+                        if cancelled:
+                            # Also catches disconnect just before begin_session.
+                            self.pipeline.request_abort(abort_reason or "Controlling client disconnected.")
+                        elif inactive_for >= self.config.controller_watchdog_seconds:
+                            if self.pipeline.request_abort("Controlling client heartbeat timed out."):
+                                watchdog_inactive_for = inactive_for
                 except Exception as exc:
                     self._log(
                         f"Pipeline monitor failed: {type(exc).__name__}: {exc}",
                         level="ERROR",
                         event="pipeline_monitor_failed",
                     )
-                    self.pipeline.request_abort(f"Pipeline monitor failure: {type(exc).__name__}: {exc}")
+                    with self._control_lock:
+                        if self._control_connection is owner and self._control_generation == owner_generation:
+                            self.pipeline.request_abort(f"Pipeline monitor failure: {type(exc).__name__}: {exc}")
+            if watchdog_inactive_for is not None:
+                self._log(
+                    f"Aborting capture because the controlling client heartbeat was stale for {watchdog_inactive_for:.3f}s.",
+                    level="ERROR",
+                    event="capture_watchdog_timeout",
+                    inactive_seconds=watchdog_inactive_for,
+                )
             now = time.monotonic()
             if self.pipeline.active and now - self._last_metrics_log >= 5.0:
                 self._log_pipeline_metrics(event="pipeline_metrics_summary")
                 self._last_metrics_log = now
+            self._release_cancelled_control()
             self._stop.wait(self.config.capture_poll_seconds)
 
     def _handle_command(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -585,10 +725,23 @@ class AcquisitionServer:
             pipeline_metrics=snapshot,
         )
 
-    def _send_control(self, value: dict[str, Any]) -> None:
+    def _send_control(
+        self,
+        value: dict[str, Any],
+        *,
+        connection: socket.socket | None = None,
+        generation: int | None = None,
+    ) -> None:
         with self._control_lock:
-            connection = self._control_connection
-            generation = self._control_generation
+            if connection is None:
+                connection = self._control_connection
+                generation = self._control_generation
+            if (
+                connection is not self._control_connection
+                or generation != self._control_generation
+                or (self._control_cancelled is not None and self._control_cancelled.is_set())
+            ):
+                return
         if connection is None:
             return
         try:
@@ -619,39 +772,15 @@ class AcquisitionServer:
         generation: int,
         error: Exception,
     ) -> None:
-        with self._control_lock:
-            if self._control_connection is not connection or self._control_generation != generation:
-                return
-            self._control_connection = None
-            self._control_generation += 1
+        reason = f"Control transport failed: {type(error).__name__}: {error}"
+        if not self._cancel_control(connection, generation, reason):
+            return
         self._log(
             f"Control transport failed: {type(error).__name__}: {error}",
             level="ERROR",
             event="control_response_send_failed",
             error=f"{type(error).__name__}: {error}",
         )
-        try:
-            connection.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        connection.close()
-        reason = f"Control transport failed: {type(error).__name__}: {error}"
-        try:
-            aborted = self.pipeline.request_abort(reason)
-        except Exception as abort_exc:
-            self._log(
-                f"Control-transport abort failed: {type(abort_exc).__name__}: {abort_exc}",
-                level="ERROR",
-                event="control_transport_abort_failed",
-            )
-        else:
-            if aborted:
-                self._log(
-                    "Aborted active capture after control transport failure.",
-                    level="ERROR",
-                    event="capture_aborted",
-                    reason=reason,
-                )
 
     def _log(self, message: str, *, level: str = "INFO", event: str | None = None, **data: Any) -> None:
         if level != "DEBUG":
@@ -674,10 +803,21 @@ class AcquisitionClient:
         artifact_address: tuple[str, int],
         *,
         timeout_seconds: float = 5.0,
+        start_timeout_seconds: float = 35.0,
+        heartbeat_interval_seconds: float = 1.0,
     ) -> None:
+        for name, value in (
+            ("timeout_seconds", timeout_seconds),
+            ("start_timeout_seconds", start_timeout_seconds),
+            ("heartbeat_interval_seconds", heartbeat_interval_seconds),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive.")
         self.control_address = control_address
         self.artifact_address = artifact_address
         self.timeout_seconds = timeout_seconds
+        self.start_timeout_seconds = start_timeout_seconds
+        self.heartbeat_interval_seconds = heartbeat_interval_seconds
         self._connection: socket.socket | None = None
         self._send_lock = threading.Lock()
         self._pending: dict[UUID, queue.Queue] = {}
@@ -703,12 +843,17 @@ class AcquisitionClient:
         connection = self._connection
         self._connection = None
         if connection is not None:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             connection.close()
         if self._reader is not None:
             self._reader.join(timeout=2.0)
 
     def command(self, command: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        if self._connection is None:
+        connection = self._connection
+        if connection is None:
             raise RuntimeError("Acquisition client is not connected.")
         request_id = uuid4()
         response_queue: queue.Queue = queue.Queue(maxsize=1)
@@ -716,12 +861,25 @@ class AcquisitionClient:
             self._pending[request_id] = response_queue
         try:
             with self._send_lock:
-                send_frame(self._connection, command_message(request_id, command, payload))
-            try:
-                ok, result, error = response_queue.get(timeout=self.timeout_seconds)
-            except queue.Empty as exc:
-                raise TimeoutError(f"Timed out waiting for {command} response.") from exc
+                send_frame(connection, command_message(request_id, command, payload))
+            timeout = self.start_timeout_seconds if command == "start_capture" else self.timeout_seconds
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Timed out waiting for {command} response.")
+                try:
+                    ok, result, error = response_queue.get(
+                        timeout=min(remaining, self.heartbeat_interval_seconds)
+                    )
+                    break
+                except queue.Empty:
+                    if self._closed.is_set():
+                        raise ConnectionError("Acquisition control connection closed while waiting for a response.")
+                    self.heartbeat_if_due(self.heartbeat_interval_seconds)
             if not ok:
+                if isinstance(error, Exception):
+                    raise error
                 raise RuntimeError(error)
             return result
         finally:
@@ -793,3 +951,12 @@ class AcquisitionClient:
                         self._stops.put(reason)
         except (ConnectionError, OSError, ValueError):
             pass
+        finally:
+            self._closed.set()
+            with self._pending_lock:
+                pending = tuple(self._pending.values())
+            for waiting in pending:
+                try:
+                    waiting.put_nowait((False, None, ConnectionError("Acquisition control connection closed.")))
+                except queue.Full:
+                    pass

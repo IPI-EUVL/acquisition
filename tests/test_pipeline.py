@@ -177,8 +177,8 @@ def test_capture_continues_while_persistence_is_blocked_and_stays_ordered(tmp_pa
         assert pipeline.engine.metrics.snapshot()["counters"]["accepted"] == 8
 
         release_write.set()
-        _wait_until(lambda: pipeline.engine.metrics.snapshot()["counters"].get("persisted") == 8)
         pipeline.stop_capture("test complete")
+        assert pipeline.engine.metrics.snapshot()["counters"]["persisted"] == 8
 
         reports = [update.report for update in updates if update.report is not None]
         manifests = [manifest for update in updates for manifest in update.closed_snapshots]
@@ -579,4 +579,118 @@ def test_flush_drain_timeout_aborts_but_finishes_the_in_flight_write(
         assert updates[-1].stop_reason == metrics["terminal_error"]
     finally:
         release_write.set()
+        pipeline.shutdown()
+
+
+@pytest.mark.parametrize("value", [0, -1, True, float("nan"), float("inf")])
+def test_pipeline_rejects_invalid_startup_deadline(value) -> None:
+    with pytest.raises(ValueError, match="startup_timeout_seconds"):
+        PipelineConfig(startup_timeout_seconds=value)
+
+
+def test_source_startup_has_its_own_deadline(tmp_path, monkeypatch) -> None:
+    pipeline, source, _store, _spool, _updates = _make_pipeline(
+        tmp_path,
+        (),
+        rotation=RotationConfig(),
+        config=PipelineConfig(drain_timeout_seconds=0.1, startup_timeout_seconds=1.0),
+    )
+    real_open = source.open
+
+    def slow_open() -> None:
+        time.sleep(0.25)
+        real_open()
+
+    monkeypatch.setattr(source, "open", slow_open)
+    try:
+        session_id = uuid4()
+        assert pipeline.start_capture(session_id) == session_id
+        assert pipeline.active
+        pipeline.stop_capture("slow startup completed")
+        assert source.closed.is_set()
+        assert not pipeline.active
+    finally:
+        pipeline.shutdown()
+
+
+def test_cancel_during_source_open_never_reports_success_and_allows_reopen(tmp_path, monkeypatch) -> None:
+    pipeline, source, store, spool, _updates = _make_pipeline(
+        tmp_path,
+        (1,),
+        rotation=RotationConfig(),
+        config=PipelineConfig(startup_timeout_seconds=2.0),
+    )
+    open_started = threading.Event()
+    release_open = threading.Event()
+    real_open = source.open
+    results = []
+
+    def blocked_open() -> None:
+        open_started.set()
+        assert release_open.wait(2.0)
+        real_open()
+
+    def start() -> None:
+        try:
+            results.append(pipeline.start_capture(uuid4()))
+        except Exception as exc:
+            results.append(exc)
+
+    monkeypatch.setattr(source, "open", blocked_open)
+    starter = threading.Thread(target=start)
+    starter.start()
+    try:
+        assert open_started.wait(1.0)
+        assert pipeline.request_abort("Controller disconnected during startup.")
+        release_open.set()
+        starter.join(2.0)
+        assert not starter.is_alive()
+        assert len(results) == 1
+        assert isinstance(results[0], RuntimeError)
+        assert "Controller disconnected during startup" in str(results[0])
+        assert source.closed.is_set()
+        assert source.captured_count == 0
+        assert pipeline.engine.metrics.snapshot()["counters"].get("accepted", 0) == 0
+        assert not pipeline.active
+        assert not any(thread.is_alive() for thread in pipeline._threads)
+        assert spool.load().stop_reason == "Controller disconnected during startup."
+
+        spool.release(store)
+        reopened_session = uuid4()
+        assert pipeline.start_capture(reopened_session) == reopened_session
+        _wait_until(lambda: pipeline.engine.metrics.snapshot()["counters"].get("accepted") == 1)
+        pipeline.stop_capture("reopened successfully")
+        assert pipeline.engine.metrics.snapshot()["counters"]["persisted"] == 1
+    finally:
+        release_open.set()
+        starter.join(2.0)
+        pipeline.shutdown()
+
+
+def test_startup_deadline_aborts_and_cleans_up_without_capturing(tmp_path, monkeypatch) -> None:
+    pipeline, source, _store, spool, _updates = _make_pipeline(
+        tmp_path,
+        (1,),
+        rotation=RotationConfig(),
+        config=PipelineConfig(startup_timeout_seconds=0.05, drain_timeout_seconds=1.0),
+    )
+    real_open = source.open
+
+    def slow_open() -> None:
+        time.sleep(0.2)
+        real_open()
+
+    monkeypatch.setattr(source, "open", slow_open)
+    started = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="pipeline start deadline"):
+            pipeline.start_capture(uuid4())
+        assert time.monotonic() - started < 1.5
+        assert source.closed.is_set()
+        assert source.captured_count == 0
+        assert not pipeline.active
+        assert not any(thread.is_alive() for thread in pipeline._threads)
+        assert spool.load().stop_reason == "Pulse source did not open before the pipeline start deadline."
+        assert pipeline.engine.metrics.snapshot()["counters"].get("accepted", 0) == 0
+    finally:
         pipeline.shutdown()
