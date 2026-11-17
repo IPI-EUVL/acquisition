@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
+from euv_acquisition.models import PulseReport
 from euv_acquisition.pipeline import CapturePipeline, PipelineConfig
 from euv_acquisition.protocol import (
     PROTOCOL_VERSION,
@@ -796,6 +797,15 @@ class AcquisitionServer:
             )
 
 
+@dataclass(frozen=True)
+class ReportActivity:
+    """Latest advancing pulse received locally, independent of processing backlog."""
+
+    session_id: UUID
+    sequence: int
+    received_at_monotonic: float
+
+
 class AcquisitionClient:
     def __init__(
         self,
@@ -828,6 +838,9 @@ class AcquisitionClient:
         self._closed = threading.Event()
         self._reader: threading.Thread | None = None
         self._last_heartbeat_monotonic = 0.0
+        self._report_activity_lock = threading.Lock()
+        self._report_session_id: UUID | None = None
+        self._report_activity: ReportActivity | None = None
 
     def connect(self) -> None:
         if self._connection is not None:
@@ -840,6 +853,9 @@ class AcquisitionClient:
 
     def close(self) -> None:
         self._closed.set()
+        with self._report_activity_lock:
+            self._report_session_id = None
+            self._report_activity = None
         connection = self._connection
         self._connection = None
         if connection is not None:
@@ -855,6 +871,16 @@ class AcquisitionClient:
         connection = self._connection
         if connection is None:
             raise RuntimeError("Acquisition client is not connected.")
+        if command == "start_capture":
+            # Establish the session before sending: reports may precede the
+            # start response. Copy the payload so callers retain their input.
+            payload = dict(payload or {})
+            if payload.get("session_id") is None:
+                payload["session_id"] = str(uuid4())
+            session_id = UUID(str(payload["session_id"]))
+            with self._report_activity_lock:
+                self._report_session_id = session_id
+                self._report_activity = None
         request_id = uuid4()
         response_queue: queue.Queue = queue.Queue(maxsize=1)
         with self._pending_lock:
@@ -902,6 +928,29 @@ class AcquisitionClient:
         self._last_heartbeat_monotonic = now
         return True
 
+    def get_report_activity(self, session_id: UUID) -> ReportActivity | None:
+        """Return pulse receipt evidence for this session, never heartbeat traffic."""
+        with self._report_activity_lock:
+            activity = self._report_activity
+            return activity if activity is not None and activity.session_id == session_id else None
+
+    def _record_report_activity(self, value: dict[str, Any]) -> None:
+        try:
+            report = PulseReport.from_dict(value)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            # Still queue the original report for the consumer's error handling;
+            # malformed data must not keep the pulse-loss interlock satisfied.
+            return
+        with self._report_activity_lock:
+            if report.session_id != self._report_session_id:
+                return
+            previous = self._report_activity
+            if previous is not None and report.sequence <= previous.sequence:
+                return
+            self._report_activity = ReportActivity(
+                report.session_id, report.sequence, time.monotonic()
+            )
+
     def get_report(self, timeout: float | None = None) -> dict[str, Any]:
         return self._reports.get(timeout=timeout)
 
@@ -942,6 +991,7 @@ class AcquisitionClient:
                 elif message_type == "pulse_report":
                     report = message.get("report")
                     if isinstance(report, dict):
+                        self._record_report_activity(report)
                         self._reports.put(report)
                 elif message_type == "snapshot_closed":
                     self._snapshots.put(SnapshotManifest.from_dict(message.get("manifest")))
