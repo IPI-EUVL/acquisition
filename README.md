@@ -275,3 +275,25 @@ Release `0.1.4-cp312-b0e5b9b38a87` was deployed and enabled on this board on
 2026-11-16 after native tests and a 60-second, 96 Hz simulated acquisition.
 See [the cp312 validation record](vendor/armv7/cp312/README.md#validation-and-deployment-recorded-2026-11-16)
 for results and the remaining physical-capture acceptance boundary.
+
+## Long-exposure status and persistence (0.1.7)
+
+Regular monitoring should use `status` with `{"include_snapshots": false}` when
+`capabilities.compact_status` is true. This returns `session_summary`, containing
+session metadata and snapshot/acknowledgement counts, instead of `session`.
+The default `status`, `list_snapshots`, and lifecycle responses retain their full
+recovery inventories. A summary must not be parsed as an empty capture manifest.
+
+The spool caches immutable manifests and invalidates them on external file
+replacement or deletion. Durable checkpoints still use fsync and atomic replace;
+the cache advances only after the write succeeds. Encoding a checkpoint once and
+writing it in one operation reduces Python overhead. Full checkpoint writes still
+grow with snapshot count; this change preserves the existing recovery format.
+Command logs contain inventory counts rather than copying entire inventories.
+
+On 2026-11-17, a 95 Hz exposure showed snapshot imports growing from 267–278 ms
+near startup to 1,328–1,489 ms around 16 minutes. Board acknowledgement means grew
+from 32.5 to 917 ms, and status means from 9.3 to 736 ms. Local synthetic tests at
+365 snapshots reduced repeated manifest reads from 2.45 to 0.0044 ms and durable
+acknowledgements from 11.70 to 1.89 ms. These are desktop measurements; long-run
+performance on the Red Pitaya must be checked after deployment.

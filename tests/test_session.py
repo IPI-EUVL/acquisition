@@ -1,4 +1,7 @@
 from collections import deque
+from dataclasses import replace
+import json
+from types import SimpleNamespace
 import os
 import threading
 import time
@@ -22,7 +25,7 @@ from euv_acquisition.session import (
     RotationConfig,
     SpoolRepository,
 )
-from euv_acquisition.snapshot import SnapshotStore, read_snapshot
+from euv_acquisition.snapshot import SnapshotManifest, SnapshotStore, read_snapshot
 
 
 class QueuePulseSource:
@@ -272,3 +275,96 @@ def test_spool_retries_a_transient_windows_manifest_replace_failure(tmp_path, mo
 
     assert manifest.state is CaptureSessionState.ACTIVE
     assert len(attempts) == 3
+
+
+def test_spool_reuses_parsed_manifest_and_bounded_summary(tmp_path, monkeypatch) -> None:
+    spool = SpoolRepository(tmp_path)
+    initial = spool.begin(uuid4(), "simulated", "test", 1)
+    snapshot_id = uuid4()
+    snapshot = SnapshotManifest(
+        snapshot_id, initial.session_id, f"snap_{snapshot_id}.h5", 100, "0" * 64,
+        0, 249, 250, SnapshotCloseReason.PULSE_LIMIT, 1, 2,
+    )
+    spool.add_snapshot(snapshot)
+    spool.acknowledge(snapshot_id)
+    recovered = SpoolRepository(tmp_path)
+    expected = recovered.load()
+
+    def unexpected_decode(*args, **kwargs):
+        raise AssertionError("Unchanged spool must not be decoded or serialized for polling.")
+
+    monkeypatch.setattr("euv_acquisition.session.json.load", unexpected_decode)
+    monkeypatch.setattr(CaptureSessionManifest, "to_dict", unexpected_decode)
+    for _ in range(5):
+        assert recovered.load() is expected
+        summary = recovered.summary()
+        assert "snapshots" not in summary
+        assert summary["snapshot_count"] == summary["acknowledged_snapshot_count"] == 1
+        assert summary["unacknowledged_snapshot_count"] == 0
+        summary["snapshot_count"] = -1
+    assert recovered.summary()["snapshot_count"] == 1
+
+
+def test_spool_cache_detects_external_atomic_replacement_and_deletion(tmp_path) -> None:
+    spool = SpoolRepository(tmp_path)
+    initial = spool.begin(uuid4(), "simulated", "test", 1)
+    replaced = replace(initial, state=CaptureSessionState.STOPPED, stop_reason="external stop")
+    replacement_path = tmp_path / "replacement.json"
+    replacement_path.write_text(json.dumps(replaced.to_dict()), encoding="utf-8")
+    os.replace(replacement_path, spool.manifest_path)
+    assert spool.load() == replaced
+    assert spool.summary()["state"] == "stopped"
+    spool.manifest_path.unlink()
+    assert spool.load() is None
+    assert spool.summary() is None
+
+
+def test_spool_cache_uses_consistent_stat_api_when_handle_ctime_differs(tmp_path, monkeypatch) -> None:
+    spool = SpoolRepository(tmp_path)
+    spool.begin(uuid4(), "simulated", "test", 1)
+    real_fstat = os.fstat
+
+    def different_handle_ctime(fd):
+        stat = real_fstat(fd)
+        return SimpleNamespace(
+            st_mtime_ns=stat.st_mtime_ns, st_ctime_ns=stat.st_ctime_ns + 1000000,
+            st_size=stat.st_size, st_ino=stat.st_ino,
+        )
+
+    monkeypatch.setattr("euv_acquisition.session.os.fstat", different_handle_ctime)
+    recovered = SpoolRepository(tmp_path)
+    expected = recovered.load()
+    for _ in range(5):
+        assert recovered.load() is expected
+        assert recovered.summary()["session_id"] == str(expected.session_id)
+
+
+@pytest.mark.parametrize("operation", ["fsync", "replace"])
+def test_spool_failed_durable_write_does_not_advance_cache(tmp_path, monkeypatch, operation) -> None:
+    spool = SpoolRepository(tmp_path)
+    initial = spool.begin(uuid4(), "simulated", "test", 1)
+
+    def fail(*args, **kwargs):
+        raise OSError("durable write failed")
+
+    monkeypatch.setattr(f"euv_acquisition.session.os.{operation}", fail)
+    with pytest.raises(OSError, match="durable write failed"):
+        spool.stop(None, "test stop")
+    assert spool.load() == initial
+    assert spool.summary()["state"] == "active"
+    assert SpoolRepository(tmp_path).load() == initial
+    assert not list(tmp_path.glob(".capture_session.json.*.tmp"))
+
+
+def test_spool_duplicate_acknowledgement_requires_no_rewrite(tmp_path, monkeypatch) -> None:
+    engine, _, spool = _engine(tmp_path, timestamps=(1,))
+    engine.start()
+    engine.capture_once()
+    snapshot = engine.flush().closed_snapshots[0]
+    expected = spool.acknowledge(snapshot.snapshot_id)
+
+    def unexpected_write(*args, **kwargs):
+        raise AssertionError("Duplicate acknowledgement must not rewrite the manifest.")
+
+    monkeypatch.setattr(spool, "_write", unexpected_write)
+    assert spool.acknowledge(snapshot.snapshot_id) is expected

@@ -155,21 +155,65 @@ class SpoolRepository:
         self.server_boot_id = server_boot_id or uuid4()
         self.manifest_path = self.root / SESSION_MANIFEST_FILENAME
         self._lock = threading.RLock()
+        self._cached_manifest: CaptureSessionManifest | None = None
+        self._cached_signature: tuple[int, int, int, int] | None = None
+        self._cached_summary: dict | None = None
+
+    @staticmethod
+    def _file_signature(stat: os.stat_result) -> tuple[int, int, int, int]:
+        return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino
+
+    def _cache(self, manifest: CaptureSessionManifest, signature: tuple[int, int, int, int]) -> None:
+        acknowledged = sum(item.acknowledged for item in manifest.snapshots)
+        summary = replace(manifest, snapshots=()).to_dict()
+        summary.pop("snapshots")
+        summary.update(
+            snapshot_count=len(manifest.snapshots),
+            acknowledged_snapshot_count=acknowledged,
+            unacknowledged_snapshot_count=len(manifest.snapshots) - acknowledged,
+        )
+        self._cached_manifest = manifest
+        self._cached_signature = signature
+        self._cached_summary = summary
+
+    def _clear_cache(self) -> None:
+        self._cached_manifest = None
+        self._cached_signature = None
+        self._cached_summary = None
 
     def load(self) -> CaptureSessionManifest | None:
         with self._lock:
             try:
+                signature = self._file_signature(self.manifest_path.stat())
+                if signature == self._cached_signature:
+                    return self._cached_manifest
                 with self.manifest_path.open("r", encoding="utf-8") as source:
-                    return CaptureSessionManifest.from_dict(json.load(source))
+                    manifest = CaptureSessionManifest.from_dict(json.load(source))
+                # Compare signatures from the same API: on Windows fstat()
+                # and Path.stat() can disagree about ctime after replacement.
+                # Keep the pre-read signature so a concurrent replacement
+                # invalidates this cached revision on the next load.
             except FileNotFoundError:
+                self._clear_cache()
                 return None
+            self._cache(manifest, signature)
+            return manifest
+
+    def summary(self) -> dict | None:
+        """Return bounded status metadata without serializing the snapshot history."""
+        with self._lock:
+            self.load()
+            return None if self._cached_summary is None else dict(self._cached_summary)
 
     def _write(self, manifest: CaptureSessionManifest) -> CaptureSessionManifest:
         with self._lock:
+            # json.dump repeatedly calls Python write() for every field in the
+            # growing inventory. Encode once, keeping the same durable format.
+            contents = json.dumps(manifest.to_dict(), allow_nan=False, separators=(",", ":"))
             temporary = self.root / f".{SESSION_MANIFEST_FILENAME}.{uuid4().hex}.tmp"
             try:
                 with temporary.open("x", encoding="utf-8", newline="\n") as output:
-                    json.dump(manifest.to_dict(), output, allow_nan=False, separators=(",", ":"))
+                    output.write(contents)
                     output.flush()
                     os.fsync(output.fileno())
                 for attempt in range(1, MANIFEST_REPLACE_ATTEMPTS + 1):
@@ -182,6 +226,9 @@ class SpoolRepository:
                         time.sleep(MANIFEST_REPLACE_DELAY_SECONDS * attempt)
             finally:
                 temporary.unlink(missing_ok=True)
+            # Do not expose a new revision until fsync and atomic replacement
+            # have succeeded. A later instance always recovers from disk.
+            self._cache(manifest, self._file_signature(self.manifest_path.stat()))
             return manifest
 
     def begin(
@@ -226,6 +273,8 @@ class SpoolRepository:
             for item in current.snapshots:
                 if item.manifest.snapshot_id == snapshot_id:
                     found = True
+                    if item.acknowledged:
+                        return current
                     item = replace(item, acknowledged=True)
                 snapshots.append(item)
             if not found:
@@ -285,6 +334,7 @@ class SpoolRepository:
             for item in current.snapshots:
                 snapshot_store.path_for(item.manifest).unlink(missing_ok=True)
             self.manifest_path.unlink()
+            self._clear_cache()
 
     def discard_diagnostic(self, snapshot_store: SnapshotStore, session_id: UUID) -> None:
         with self._lock:
@@ -298,6 +348,7 @@ class SpoolRepository:
             for item in current.snapshots:
                 snapshot_store.path_for(item.manifest).unlink(missing_ok=True)
             self.manifest_path.unlink()
+            self._clear_cache()
 
     def _require(self) -> CaptureSessionManifest:
         manifest = self.load()

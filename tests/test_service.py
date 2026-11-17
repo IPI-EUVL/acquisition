@@ -1,18 +1,20 @@
 import time
+import json
 import threading
 import socket
 from collections import deque
+from dataclasses import replace
 from uuid import uuid4
 
 import numpy as np
 import pytest
 
 import euv_acquisition.service as service_module
-from euv_acquisition.models import CaptureConfig, CapturedPulse
+from euv_acquisition.models import CaptureConfig, CapturedPulse, SnapshotCloseReason
 from euv_acquisition.service import AcquisitionClient, AcquisitionServer, ServiceConfig
-from euv_acquisition.session import CaptureEngine, CaptureSessionState, RotationConfig, SpoolRepository
+from euv_acquisition.session import CaptureEngine, CaptureSessionManifest, CaptureSessionState, RotationConfig, SpoolRepository, StoredSnapshot
 from euv_acquisition.simulator_controls import SimulatorFaultControls
-from euv_acquisition.snapshot import SnapshotStore
+from euv_acquisition.snapshot import SnapshotManifest, SnapshotStore
 
 
 class _Logger:
@@ -726,6 +728,7 @@ def test_service_reports_capabilities_and_defaults_capture_to_experiment(tmp_pat
             "simulator_controls": False,
             "asynchronous_control_writer": True,
             "pipeline_metrics": True,
+            "compact_status": True,
         }
         assert status["simulator"] is None
         assert status["pipeline_metrics"]["schema_version"] == 1
@@ -735,6 +738,51 @@ def test_service_reports_capabilities_and_defaults_capture_to_experiment(tmp_pat
     finally:
         client.close()
         server.close()
+
+
+def test_compact_status_is_bounded_and_full_status_preserves_recovery_inventory(tmp_path) -> None:
+    logger = _Logger()
+    server = _server(tmp_path, timestamps=(), logger=logger)
+    client = AcquisitionClient(server.control_address, server.artifact_address)
+    client.connect()
+    try:
+        empty = client.command("status", {"include_snapshots": False})
+        assert "session" not in empty
+        assert empty["session_summary"] is None
+        session = server.engine.spool.begin(uuid4(), "simulated", "test", 1)
+        snapshots = []
+        for i in range(500):
+            snapshot_id = uuid4()
+            snapshots.append(StoredSnapshot(SnapshotManifest(
+                snapshot_id, session.session_id, f"snap_{snapshot_id}.h5", 100, "0" * 64,
+                i * 250, i * 250 + 249, 250, SnapshotCloseReason.PULSE_LIMIT, i, i + 1,
+            ), acknowledged=i < 499))
+        expected = server.engine.spool._write(replace(session, snapshots=tuple(snapshots)))
+        compact = client.command("status", {"include_snapshots": False})
+        full = client.command("status")
+        explicit_full = client.command("status", {"include_snapshots": True})
+        assert compact["session_summary"]["snapshot_count"] == 500
+        assert compact["session_summary"]["acknowledged_snapshot_count"] == 499
+        assert compact["session_summary"]["unacknowledged_snapshot_count"] == 1
+        assert "snapshots" not in compact["session_summary"]
+        assert "session" not in compact
+        assert CaptureSessionManifest.from_dict(full["session"]) == expected
+        assert explicit_full["session"] == full["session"]
+        assert len(json.dumps(compact)) * 10 < len(json.dumps(full))
+        logged_results = [data["result"] for _, data in logger.records
+                          if data.get("command") == "status" and "result" in data]
+        assert all("snapshots" not in result.get("session", {}) for result in logged_results)
+        assert any(result.get("session", {}).get("snapshot_count") == 500 for result in logged_results)
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.parametrize("payload", [{"unknown": True}, {"include_snapshots": 0}, {"include_snapshots": "false"}])
+def test_status_rejects_invalid_compact_requests(tmp_path, payload) -> None:
+    server = _server(tmp_path, timestamps=(), start=False)
+    with pytest.raises(ValueError):
+        server._handle_command("status", payload)
 
 
 def test_service_purges_and_discards_diagnostic_artifacts(tmp_path) -> None:

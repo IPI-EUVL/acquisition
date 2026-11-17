@@ -352,7 +352,7 @@ class AcquisitionServer:
                         event="control_command_completed",
                         command=command,
                         request_id=str(request_id),
-                        result=result,
+                        result=self._command_result_for_log(result),
                     )
                     self._send_control(
                         response_message(request_id, ok=True, result=result),
@@ -581,9 +581,12 @@ class AcquisitionServer:
             self._log("Flushed the active capture snapshot.", event="capture_snapshot_flushed")
             return self._status_value()
         if command == "status":
-            if payload:
-                raise ValueError("status does not accept payload fields.")
-            return self._status_value()
+            if set(payload) - {"include_snapshots"}:
+                raise ValueError("status accepts only include_snapshots.")
+            include_snapshots = payload.get("include_snapshots", True)
+            if not isinstance(include_snapshots, bool):
+                raise ValueError("include_snapshots must be boolean.")
+            return self._status_value(include_snapshots=include_snapshots)
         if command == "list_snapshots":
             if payload:
                 raise ValueError("list_snapshots does not accept payload fields.")
@@ -657,8 +660,12 @@ class AcquisitionServer:
                 return stored.manifest
         raise ValueError(f"Snapshot {snapshot_id} is not available.")
 
-    def _status_value(self) -> dict[str, Any]:
-        session = self.engine.spool.load()
+    def _status_value(self, *, include_snapshots: bool = True) -> dict[str, Any]:
+        if include_snapshots:
+            session = self.engine.spool.load()
+            session_status = {"session": None if session is None else session.to_dict()}
+        else:
+            session_status = {"session_summary": self.engine.spool.summary()}
         return {
             "server_boot_id": str(self.engine.spool.server_boot_id),
             "source_kind": self.engine.source_kind,
@@ -670,12 +677,25 @@ class AcquisitionServer:
                 "simulator_controls": self._simulator_controls is not None,
                 "asynchronous_control_writer": True,
                 "pipeline_metrics": True,
+                "compact_status": True,
             },
             "simulator": None if self._simulator_controls is None else self._simulator_controls.status_value(),
             "capture_active": self.engine.active,
-            "session": None if session is None else session.to_dict(),
             "pipeline_metrics": self.engine.metrics.snapshot(),
-        }
+        } | session_status
+
+    @staticmethod
+    def _command_result_for_log(result: dict[str, Any]) -> dict[str, Any]:
+        """Keep recovery inventories in the RPC response, not every log record."""
+        summary = dict(result)
+        session = summary.get("session")
+        if isinstance(session, dict) and isinstance(session.get("snapshots"), list):
+            summary["session"] = {
+                key: value for key, value in session.items() if key != "snapshots"
+            } | {"snapshot_count": len(session["snapshots"])}
+        if isinstance(summary.get("snapshots"), list):
+            summary["snapshot_count"] = len(summary.pop("snapshots"))
+        return summary
 
     def _emit_update(self, update: CaptureUpdate) -> None:
         for manifest in update.closed_snapshots:
