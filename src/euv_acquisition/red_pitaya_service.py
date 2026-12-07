@@ -16,6 +16,7 @@ from euv_acquisition.snapshot import SnapshotStore
 from euv_acquisition.source_identity import RED_PITAYA_SOURCE_ID, RED_PITAYA_SOURCE_KIND
 from euv_acquisition.sources.isolated import CaptureProcessConfig, IsolatedPulseSource
 from euv_acquisition.sources.red_pitaya import CaptureMode, RedPitayaPulseSource
+from euv_acquisition.sources.red_pitaya_waveforms import RedPitayaWaveformSource
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -115,6 +116,7 @@ def _build_server(args: argparse.Namespace, *, logger=None) -> AcquisitionServer
             pipeline_drain_timeout_seconds=args.pipeline_drain_timeout_seconds,
         ),
         logger=logger,
+        waveform_source_factory=RedPitayaWaveformSource,
     )
 
 

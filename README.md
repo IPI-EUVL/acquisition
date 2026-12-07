@@ -297,3 +297,58 @@ from 32.5 to 917 ms, and status means from 9.3 to 736 ms. Local synthetic tests 
 365 snapshots reduced repeated manifest reads from 2.45 to 0.0044 ms and durable
 acknowledgements from 11.70 to 1.89 ms. These are desktop measurements; long-run
 performance on the Red Pitaya must be checked after deployment.
+
+## Finite multichannel waveform capture
+
+The same acquisition service connection can perform a finite waveform capture
+without photodiode integration or dose calibration. A capture selects input
+channels, trigger channel or external trigger, sample rate, record length,
+pretrigger time, and a timeout. `WaveformBatch` preserves each selected channel
+as a separate `(shots, samples)` array with the actual time axis and timestamps.
+The HDF5 artifact uses the source's floating-point precision and no compression,
+averaging, or waveform reduction. Probe settings and instrument timing metadata
+remain attached to the samples; scope probe scaling is applied only once.
+
+The existing Red Pitaya, Siglent, and simulator services advertise
+`capabilities.finite_waveforms`. They serialize continuous and finite captures on
+one control connection and require retained data to be acknowledged before
+starting another capture. The chamber acquisition subsystem forwards these
+commands under its existing resource claim.
+
+For an MXO 4, or an instrument dedicated to finite measurements, run the finite
+daemon with its own spool directory and a stable source ID:
+
+```powershell
+python -m euv_acquisition.waveform_service --backend mxo --source-id mxo4-lab --visa-resource "YOUR_VISA_RESOURCE" --spool "C:\euvl-data\mxo-waveform-spool" --control-port 11762 --artifact-port 11763
+```
+
+The standalone daemon defaults to ports 11762/11763. Backends are `mxo`,
+`siglent`, `red-pitaya`, and `simulated`. Use one daemon per physical instrument.
+For a Siglent already served by `euv-acquisition-siglent`, update that service
+and use its finite factory rather than launching a second VISA owner. Its passive
+observer must release its control connection before another controller connects.
+The service cannot arbitrate separate daemons or third-party VISA clients.
+
+The control protocol adds `waveform_start` with `capture_id`, `config`, and
+`count`; `waveform_status`, `waveform_stop`, `waveform_recover`, and
+`waveform_acknowledge` identify the same capture. Start is asynchronous, so Stop
+and heartbeats remain responsive. `AcquisitionClient.fetch_waveform()` transfers
+the retained artifact over the existing artifact port, verifies its SHA-256,
+and returns a `WaveformManifest`. Acknowledge only after durable experiment-library
+persistence. Repeating the same start or acknowledgement after a lost response
+does not start another capture or require deleting data manually.
+
+Cancellation, timeout, and driver errors retain complete waveforms already read.
+Partial and failed artifacts remain in `finite-waveforms` until acknowledged;
+restarting the service preserves their inventory. Explicit recovery retries
+instrument cleanup and reconstructs a manifest if publication was interrupted.
+It does not resume a sweep. The chamber's capture-intent record supplies the run
+and bias association when importing a retained capture after a restart.
+
+MXO captures require an even record length of at least 1000 samples. Scope
+drivers verify the accepted sample rate and preserve the actual waveform timing.
+The Red Pitaya backend supports both inputs simultaneously, a record of at most
+16384 samples, and the rates available from its 125 MHz ADC decimation factors.
+Its external trigger uses the hardware threshold when that board lacks adjustable
+external-trigger level support. These paths have fake-instrument and local-service
+regression coverage; instrument-specific commissioning remains a hardware check.

@@ -106,11 +106,20 @@ class AcquisitionServer:
         *,
         logger: ServiceLogger | None = None,
         simulator_controls: SimulatorControlProvider | None = None,
+        waveform_source_factory=None,
     ) -> None:
         self.engine = engine
         self.config = config
         self._logger = logger
         self._simulator_controls = simulator_controls
+        self._waveforms = None
+        if waveform_source_factory is not None:
+            from euv_acquisition.finite_capture import FiniteCaptureManager
+            self._waveforms = FiniteCaptureManager(
+                engine.snapshot_store.root, waveform_source_factory,
+                source_kind=engine.source_kind, source_id=engine.source_id,
+                log=self._log,
+            )
         self._stop = threading.Event()
         self._control_listener: socket.socket | None = None
         self._artifact_listener: socket.socket | None = None
@@ -190,6 +199,11 @@ class AcquisitionServer:
     def close(self) -> None:
         self._log("Acquisition server shutdown requested.", event="acquisition_server_stopping")
         self._stop.set()
+        if self._waveforms is not None:
+            try:
+                self._waveforms.close(self.config.pipeline_drain_timeout_seconds)
+            except Exception as exc:
+                self._log(f"Finite waveform cleanup failed: {exc}", level="ERROR", event="waveform_cleanup_failed")
         was_active = self.pipeline.active
         try:
             self.pipeline.shutdown("Acquisition server is shutting down.")
@@ -319,7 +333,7 @@ class AcquisitionServer:
                 if not current or cancelled.is_set():
                     break
                 request_id, command, payload = queued.request_id, queued.command, queued.payload
-                command_log_level = "DEBUG" if command == "status" else "INFO"
+                command_log_level = "DEBUG" if command in ("status", "waveform_status") else "INFO"
                 self._log(
                     f"Received control command {command} ({request_id}).",
                     level=command_log_level,
@@ -392,6 +406,8 @@ class AcquisitionServer:
             # Keep the owner locked until the abort request is applied so it
             # cannot arrive after ownership has moved to another controller.
             self.pipeline.request_abort(reason)
+            if self._waveforms is not None:
+                self._waveforms.stop()
         try:
             connection.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -407,6 +423,7 @@ class AcquisitionServer:
                 and self._control_worker_done is not None
                 and self._control_worker_done.is_set()
                 and self.pipeline.cleanup_complete
+                and (self._waveforms is None or not self._waveforms.active)
             ):
                 self._control_connection = None
                 self._control_cancelled = None
@@ -470,6 +487,14 @@ class AcquisitionServer:
     def _serve_artifact(self, connection: socket.socket) -> None:
         try:
             request = receive_frame(connection)
+            if isinstance(request, dict) and request.get("type") == "waveform_artifact_request":
+                if set(request) != {"protocol_version", "type", "capture_id"} or request["protocol_version"] != PROTOCOL_VERSION:
+                    raise ValueError("Invalid waveform artifact request.")
+                if self._waveforms is None:
+                    raise ValueError("Finite waveforms are not supported by this service.")
+                manifest, path = self._waveforms.artifact(request["capture_id"])
+                send_artifact(connection, manifest, path)
+                return
             expected = {"protocol_version", "type", "snapshot_id"}
             if not isinstance(request, dict) or set(request) != expected:
                 raise ValueError("Artifact request contains unknown or missing fields.")
@@ -505,6 +530,11 @@ class AcquisitionServer:
 
     def _capture_loop(self) -> None:
         while not self._stop.is_set():
+            if self._waveforms is not None and self._waveforms.active:
+                with self._control_lock:
+                    if (self._control_cancelled is not None and self._control_cancelled.is_set()
+                            or time.monotonic() - self._last_controller_activity >= self.config.controller_watchdog_seconds):
+                        self._waveforms.stop()
             watchdog_inactive_for = None
             if self.pipeline.active and not self.pipeline.stopping:
                 owner = None
@@ -546,7 +576,26 @@ class AcquisitionServer:
             self._stop.wait(self.config.capture_poll_seconds)
 
     def _handle_command(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if command.startswith("waveform_"):
+            if self._waveforms is None:
+                raise ValueError("This acquisition service does not support finite waveforms; update its backend service.")
+            if command == "waveform_start":
+                if set(payload) != {"capture_id", "config", "count"}:
+                    raise ValueError("waveform_start requires capture_id, config, and count.")
+                if not self.pipeline.cleanup_complete or self.engine.spool.load() is not None:
+                    raise RuntimeError("Continuous capture or retained pulse artifacts must finish before finite capture.")
+                return self._waveforms.start(payload["capture_id"], payload["config"], payload["count"])
+            if command in ("waveform_status", "waveform_stop", "waveform_acknowledge", "waveform_recover"):
+                if set(payload) != {"capture_id"}:
+                    raise ValueError(f"{command} requires capture_id.")
+                operation = {"waveform_status": self._waveforms.status, "waveform_stop": self._waveforms.stop,
+                             "waveform_acknowledge": self._waveforms.acknowledge,
+                             "waveform_recover": self._waveforms.recover}[command]
+                return operation(payload["capture_id"])
+            raise ValueError(f"Unknown finite waveform command {command}.")
         if command == "start_capture":
+            if self._waveforms is not None and (self._waveforms.active or self._waveforms.retained):
+                raise RuntimeError("Finite capture or retained waveform artifacts must finish before continuous capture.")
             if "session_id" not in payload or set(payload) - {"session_id", "purpose"}:
                 raise ValueError("start_capture requires session_id and accepts optional purpose.")
             purpose = CapturePurpose(str(payload.get("purpose", CapturePurpose.EXPERIMENT.value)))
@@ -678,9 +727,11 @@ class AcquisitionServer:
                 "asynchronous_control_writer": True,
                 "pipeline_metrics": True,
                 "compact_status": True,
+                "finite_waveforms": self._waveforms is not None,
             },
             "simulator": None if self._simulator_controls is None else self._simulator_controls.status_value(),
             "capture_active": self.engine.active,
+            "waveform_capture": None if self._waveforms is None else self._waveforms.status(),
             "pipeline_metrics": self.engine.metrics.snapshot(),
         } | session_status
 
@@ -991,6 +1042,17 @@ class AcquisitionClient:
                 },
             )
             return receive_artifact(connection, destination)
+
+    def fetch_waveform(self, capture_id: UUID, destination: str | Path, *, progress=None):
+        from euv_acquisition.waveform_transfer import receive_waveform_artifact
+        def transferred(received, total):
+            self.heartbeat_if_due(self.heartbeat_interval_seconds)
+            if progress is not None:
+                progress(received, total)
+        with socket.create_connection(self.artifact_address, timeout=self.timeout_seconds) as connection:
+            send_frame(connection, {"protocol_version": PROTOCOL_VERSION, "type": "waveform_artifact_request",
+                                    "capture_id": str(capture_id)})
+            return receive_waveform_artifact(connection, destination, progress=transferred)
 
     def _read_loop(self) -> None:
         connection = self._connection

@@ -13,6 +13,7 @@ from euv_acquisition.session import CaptureEngine, RotationConfig, SpoolReposito
 from euv_acquisition.snapshot import SnapshotStore
 from euv_acquisition.simulator_controls import SimulatorFaultControls
 from euv_acquisition.sources.simulated import SimulatedPulseConfig, SimulatedPulseSource
+from euv_acquisition.waveforms import SimulatedWaveformSource
 
 
 DEFAULT_LASER_SUBSYSTEM_UUID = uuid.uuid3(uuid.NAMESPACE_OID, "Laser Sync Controller")
@@ -103,6 +104,7 @@ def main() -> int:
         ServiceConfig(host=args.host, control_port=args.control_port, artifact_port=args.artifact_port),
         logger=logger,
         simulator_controls=controls,
+        waveform_source_factory=SimulatedWaveformSource,
     )
     stop_event = threading.Event()
     signal.signal(signal.SIGINT, lambda _signum, _frame: stop_event.set())

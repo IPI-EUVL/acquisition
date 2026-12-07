@@ -729,6 +729,7 @@ def test_service_reports_capabilities_and_defaults_capture_to_experiment(tmp_pat
             "asynchronous_control_writer": True,
             "pipeline_metrics": True,
             "compact_status": True,
+            "finite_waveforms": False,
         }
         assert status["simulator"] is None
         assert status["pipeline_metrics"]["schema_version"] == 1

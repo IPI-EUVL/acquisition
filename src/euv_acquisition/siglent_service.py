@@ -19,6 +19,7 @@ from euv_acquisition.sources.siglent import (
     SIGLENT_NOMINAL_EXPORTED_SAMPLE_RATE_HZ,
     SiglentPulseSource,
 )
+from euv_acquisition.sources.siglent_waveforms import SiglentWaveformSource
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -110,6 +111,7 @@ def _build_server(args: argparse.Namespace, *, logger=None) -> AcquisitionServer
             pipeline_drain_timeout_seconds=args.pipeline_drain_timeout_seconds,
         ),
         logger=logger,
+        waveform_source_factory=partial(SiglentWaveformSource, resource_name=args.visa_resource),
     )
 
 
