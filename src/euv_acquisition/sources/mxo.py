@@ -75,9 +75,18 @@ class MxoWaveformSource:
 
     def _read_waveform(self, channel):
         command = f"CHANnel{channel}:DATA?"
+        termination = self._scope.read_termination
         try:
-            return np.asarray(self._scope.query_binary_values(command, datatype="d", is_big_endian=False,
-                                                              container=np.array), dtype=np.float64)
+            try:
+                # REAL64 samples may contain LF bytes. USBTMC/VXI-11 message
+                # framing and the IEEE block length delimit the binary reply;
+                # text termination must not cut a transfer inside a sample.
+                self._scope.read_termination = None
+                return np.asarray(self._scope.query_binary_values(command, datatype="d", is_big_endian=False,
+                                                                  container=np.array, chunk_size=1024 * 1024),
+                                  dtype=np.float64)
+            finally:
+                self._scope.read_termination = termination
         except Exception as exc:
             raise RuntimeError(f"MXO waveform query {command!r} failed on {self._identity}: "
                                f"{type(exc).__name__}: {exc}") from exc

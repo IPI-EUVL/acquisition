@@ -47,6 +47,7 @@ class FakeScope:
             self.acquisition_count = int(command.rsplit(" ", 1)[1])
 
     def query(self, command):
+        assert self.read_termination == "\n"
         self.commands.append(command)
         if command in self.failures:
             raise self.failures[command]
@@ -98,7 +99,8 @@ class FakeScope:
 
     def query_binary_values(self, command, **options):
         self.commands.append(command)
-        assert options == dict(datatype="d", is_big_endian=False, container=np.array)
+        assert self.read_termination is None
+        assert options == dict(datatype="d", is_big_endian=False, container=np.array, chunk_size=1024 * 1024)
         channel = int(command[7])
         values = self.samples.get((self.index, channel),
                                   np.arange(1000, dtype=np.float64) / 1000 + channel + self.index)
@@ -211,6 +213,7 @@ def test_transfer_failure_retains_previous_complete_multichannel_shots():
         device.capture(3, threading.Event())
     assert result.value.partial.count == 1
     assert all(values.shape == (1, 1000) for values in result.value.partial.channels.values())
+    assert scope.read_termination == "\n"
 
 
 def test_changed_channel_axis_cannot_be_treated_as_simultaneous():

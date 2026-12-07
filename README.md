@@ -380,6 +380,10 @@ managed worker. Query failures include the exact SCPI command and instrument
 identity. Errors left queued by an earlier session are reported separately before
 configuration and included in waveform metadata; new configuration errors still
 fail the capture.
+Binary waveform transfers disable text newline detection while reading the IEEE
+block, then restore it for text queries, including after a transfer error. Raw
+little-endian float64 samples are preserved; embedded newline bytes in sample
+values must not end a USBTMC or VXI-11 transfer.
 
 The Red Pitaya backend supports both inputs simultaneously, a record of at most
 16384 samples, and the rates available from its 125 MHz ADC decimation factors.
