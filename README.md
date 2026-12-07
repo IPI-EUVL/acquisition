@@ -324,9 +324,30 @@ python -m euv_acquisition.waveform_service --backend mxo --source-id mxo4-lab --
 
 The standalone daemon defaults to ports 11762/11763. Backends are `mxo`,
 `siglent`, `red-pitaya`, and `simulated`. Use one daemon per physical instrument.
+For scope backends, `--visa-resource` is optional: start the daemon without it
+and select the scope in the Langmuir GUI. The daemon saves the selection in
+`waveform-instrument.json` inside its spool directory and restores it on restart.
+Capture requires a selected instrument. Retained captures prevent selecting a
+different instrument, including through a changed startup argument; recover the
+retained data using the original scope first. Every scope artifact records its
+actual VISA resource and instrument identity.
+
+VISA services advertise `capabilities.visa_discovery`. The read-only
+`waveform_instruments` command accepts an empty payload and returns `resources`,
+`selected_resource`, `selection_supported`, and `host`. It lists VISA instrument
+names on the acquisition service computer without opening instruments or issuing
+identification commands. `waveform_select_instrument` accepts `{"resource": "..."}`
+and returns the same fields. Discovery and selection require completed device
+cleanup; selection also requires acknowledgment of retained acquisition data.
+Manually entered VISA addresses remain supported when enumeration cannot find a
+network instrument. Install the `[storage,visa]` extras for these services.
+
 For a Siglent already served by `euv-acquisition-siglent`, update that service
 and use its finite factory rather than launching a second VISA owner. Its passive
 observer must release its control connection before another controller connects.
+This shared pulse/waveform service reports its configured VISA address with
+`selection_supported: false`; changing instruments requires its startup setting
+so that both acquisition paths continue using the same scope.
 The service cannot arbitrate separate daemons or third-party VISA clients.
 
 The control protocol adds `waveform_start` with `capture_id`, `config`, and

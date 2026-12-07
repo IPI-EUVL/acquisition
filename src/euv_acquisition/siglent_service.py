@@ -20,6 +20,7 @@ from euv_acquisition.sources.siglent import (
     SiglentPulseSource,
 )
 from euv_acquisition.sources.siglent_waveforms import SiglentWaveformSource
+from euv_acquisition.visa import VisaWaveformSourceFactory
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -97,6 +98,8 @@ def _build_server(args: argparse.Namespace, *, logger=None) -> AcquisitionServer
         source_id=args.source_id,
         rotation=RotationConfig(pulse_limit=args.sequence_count),
     )
+    waveform_source = VisaWaveformSourceFactory(SiglentWaveformSource,
+                                               resource_name=args.visa_resource, selectable=False)
     return AcquisitionServer(
         engine,
         ServiceConfig(
@@ -111,7 +114,8 @@ def _build_server(args: argparse.Namespace, *, logger=None) -> AcquisitionServer
             pipeline_drain_timeout_seconds=args.pipeline_drain_timeout_seconds,
         ),
         logger=logger,
-        waveform_source_factory=partial(SiglentWaveformSource, resource_name=args.visa_resource),
+        waveform_source_factory=waveform_source,
+        waveform_instruments=waveform_source,
     )
 
 

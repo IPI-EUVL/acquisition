@@ -174,7 +174,8 @@ class SiglentWaveformSource:
         axis = self.config.time_seconds
         arrays = {channel: [] for channel in self.config.channels}
         timestamps, preambles = [], []
-        metadata = {"instrument": self._identity, "requested_count": count, "cancelled": False,
+        metadata = {"instrument": self._identity, "visa_resource": self._resource_name,
+                    "requested_count": count, "cancelled": False,
                     "voltage_reference": "probe_tip", "probe_scaling_applied": True,
                     "timestamp_basis": "instrument_local_calendar_without_timezone",
                     "waveform_interval": 1}

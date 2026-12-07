@@ -135,7 +135,7 @@ class MxoWaveformSource:
             raise RuntimeError("MXO waveform source is not open.")
         signals = {channel: [] for channel in self.config.channels}
         axis, headers, relative, dates = None, [], [], []
-        metadata = {"instrument": self._identity, "requested_count": count,
+        metadata = {"instrument": self._identity, "visa_resource": self._resource_name, "requested_count": count,
                     "voltage_reference": "probe_tip", "probe_scaling_applied": True,
                     "timestamp_basis": "host_completion_anchored_instrument_relative",
                     "channel_settings": self._channel_metadata, "cancelled": False}

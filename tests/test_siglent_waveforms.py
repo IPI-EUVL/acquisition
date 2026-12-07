@@ -137,6 +137,7 @@ def test_all_channels_and_sequence_chunks_are_saved_at_full_resolution():
     assert np.all(np.diff(result.captured_at_unix_ns) == 10_000_000)
     assert result.metadata["probe_scaling_applied"]
     assert result.metadata["voltage_reference"] == "probe_tip"
+    assert result.metadata["visa_resource"] == "TCPIP::siglent::INSTR"
     assert len(result.metadata["preambles"]) == 2
     assert result.metadata["preambles"][0]["1"]["probe_attenuation"] == 50
     assert ":WAVeform:INTerval 1" in scope.commands

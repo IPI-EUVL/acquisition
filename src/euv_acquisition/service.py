@@ -107,11 +107,13 @@ class AcquisitionServer:
         logger: ServiceLogger | None = None,
         simulator_controls: SimulatorControlProvider | None = None,
         waveform_source_factory=None,
+        waveform_instruments=None,
     ) -> None:
         self.engine = engine
         self.config = config
         self._logger = logger
         self._simulator_controls = simulator_controls
+        self._waveform_instruments = waveform_instruments
         self._waveforms = None
         if waveform_source_factory is not None:
             from euv_acquisition.finite_capture import FiniteCaptureManager
@@ -579,11 +581,29 @@ class AcquisitionServer:
         if command.startswith("waveform_"):
             if self._waveforms is None:
                 raise ValueError("This acquisition service does not support finite waveforms; update its backend service.")
+            if command in ("waveform_instruments", "waveform_select_instrument"):
+                if self._waveform_instruments is None:
+                    raise ValueError("This service does not support VISA instrument discovery or selection.")
+                if not self.pipeline.cleanup_complete or self._waveforms.active:
+                    raise RuntimeError("Stop acquisition and finish device cleanup before accessing VISA discovery or selection.")
+                if any(not item.get("cleanup_confirmed", False) for item in self._waveforms.status()["captures"]):
+                    raise RuntimeError("Confirm waveform device cleanup before accessing VISA discovery or selection.")
+                if command == "waveform_instruments":
+                    if payload:
+                        raise ValueError("waveform_instruments does not accept payload fields.")
+                    return self._waveform_instruments.instruments()
+                if set(payload) != {"resource"}:
+                    raise ValueError("waveform_select_instrument requires only resource.")
+                if self.engine.spool.load() is not None or self._waveforms.retained:
+                    raise RuntimeError("Retained acquisition artifacts must be recovered before selecting another VISA instrument.")
+                return self._waveform_instruments.select(payload["resource"])
             if command == "waveform_start":
                 if set(payload) != {"capture_id", "config", "count"}:
                     raise ValueError("waveform_start requires capture_id, config, and count.")
                 if not self.pipeline.cleanup_complete or self.engine.spool.load() is not None:
                     raise RuntimeError("Continuous capture or retained pulse artifacts must finish before finite capture.")
+                if self._waveform_instruments is not None:
+                    self._waveform_instruments.require_selected()
                 return self._waveforms.start(payload["capture_id"], payload["config"], payload["count"])
             if command in ("waveform_status", "waveform_stop", "waveform_acknowledge", "waveform_recover"):
                 if set(payload) != {"capture_id"}:
@@ -728,6 +748,7 @@ class AcquisitionServer:
                 "pipeline_metrics": True,
                 "compact_status": True,
                 "finite_waveforms": self._waveforms is not None,
+                **({"visa_discovery": True} if self._waveform_instruments is not None else {}),
             },
             "simulator": None if self._simulator_controls is None else self._simulator_controls.status_value(),
             "capture_active": self.engine.active,

@@ -126,6 +126,7 @@ def test_segmented_channels_preserve_all_voltages_and_timing_without_probe_resca
     assert captured.metadata["channel_settings"]["1"]["probe_attenuation"] == 50
     assert captured.metadata["probe_scaling_applied"]
     assert captured.metadata["voltage_reference"] == "probe_tip"
+    assert captured.metadata["visa_resource"] == "TCPIP::mxo::INSTR"
     assert len(captured.metadata["instrument_iso_dates"]) == 3
     assert "ACQuire:TYPE SAMPle" in scope.commands
     assert "ACQuire:SEGMented:MAX OFF" in scope.commands
