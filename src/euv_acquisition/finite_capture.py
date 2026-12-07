@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 from uuid import UUID
 
-from euv_acquisition.waveforms import WaveformCaptureConfig, WaveformCaptureError, validate_count
+from euv_acquisition.waveforms import WaveformCaptureConfig, WaveformCaptureError, validate_averaging_metadata, validate_count
 from euv_acquisition.waveform_store import WaveformManifest, file_digest, read_waveforms, write_waveforms
 
 
@@ -84,7 +84,8 @@ class FiniteCaptureManager:
         with self._lock:
             previous = self._retained.get(identity)
             if previous is not None:
-                if previous["configuration"] != config.to_dict() or previous["count"] != count:
+                if (WaveformCaptureConfig.from_dict(previous["configuration"]).to_dict() != config.to_dict()
+                        or previous["count"] != count):
                     raise ValueError("Capture ID was already used with different settings.")
                 return dict(previous)
             if self.active or self._retained:
@@ -98,7 +99,7 @@ class FiniteCaptureManager:
             self._retained[identity] = value
             self._thread = threading.Thread(target=self._capture, args=(identity, config, count), name="finite-waveform-capture", daemon=True)
             self._thread.start()
-            self._emit(f"Finite waveform capture {identity} started for {count} shots.",
+            self._emit(f"Finite waveform capture {identity} started for {count} waveform records.",
                        event="waveform_capture_started", capture_id=identity, count=count,
                        source_kind=self.source_kind, source_id=self.source_id, configuration=config.to_dict())
             return dict(value)
@@ -131,6 +132,10 @@ class FiniteCaptureManager:
             if batch is not None:
                 if set(batch.channels) != set(config.channels) or batch.count > count:
                     raise ValueError("Capture source returned unexpected channels or too many waveforms.")
+                confirmed = validate_averaging_metadata(batch, config)
+                if config.waveform_mode == "average":
+                    if any(n != config.averaging_count for n in confirmed) and error is None and not self._cancel.is_set():
+                        error = f"Incomplete waveform average: requested {config.averaging_count}, confirmed {confirmed}."
                 manifest = write_waveforms(self.root / f"wave_{identity}.h5", batch, capture_id=UUID(identity),
                     source_kind=self.source_kind, source_id=self.source_id, config=config)
                 if batch.count != count and not self._cancel.is_set() and error is None:

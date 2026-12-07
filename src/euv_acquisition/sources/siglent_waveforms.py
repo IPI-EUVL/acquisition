@@ -29,6 +29,8 @@ class SiglentWaveformSource:
 
     def __init__(self, config, *, resource_name, resource_manager_factory=_resource_manager,
                  clock=time.monotonic, poll_seconds=0.02, timeout_milliseconds=5000):
+        if config.waveform_mode != "individual":
+            raise ValueError("This Siglent backend supports individual waveforms only; scope averaging requires MXO.")
         if not isinstance(resource_name, str) or not resource_name.strip():
             raise ValueError("Siglent VISA resource name cannot be empty.")
         if not math.isfinite(poll_seconds) or poll_seconds <= 0:

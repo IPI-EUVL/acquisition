@@ -1,4 +1,4 @@
-"""Finite, unaveraged MXO 4 history captures.
+"""Finite MXO 4 history captures and explicitly counted waveform averages.
 
 SCPI commands follow R&S MXO 4 User Manual 1335.5337.02-20,
 sections 18.7, 18.9, 18.10, 18.12.3 and 18.13 (waveform export).
@@ -36,6 +36,8 @@ class MxoWaveformSource:
             raise ValueError("MXO transport timeout must be a positive integer.")
         if config.sample_count < 1000 or config.sample_count % 2:
             raise ValueError("MXO record length must be an even number of at least 1000 samples.")
+        if config.averaging_count > 16777215:
+            raise ValueError("MXO averaging count exceeds the instrument limit.")
         self.config = config
         self._resource_name, self._manager_factory = resource_name, resource_manager_factory
         self._clock, self._unix_time_ns = clock, unix_time_ns
@@ -129,7 +131,10 @@ class MxoWaveformSource:
 
     def _configure(self):
         cfg = self.config
-        commands = ["STOP", "ACQuire:HISTory:STATe OFF", "ACQuire:TYPE SAMPle",
+        average = cfg.waveform_mode == "average"
+        commands = ["STOP", "ACQuire:HISTory:STATe OFF",
+                    f"ACQuire:SEGMented:STATe {'OFF' if average else 'ON'}",
+                    f"ACQuire:TYPE {'AVERage' if average else 'SAMPle'}",
                     "HDEFinition:STATe OFF", "TIMebase:ROLL:ENABle OFF",
                     "ACQuire:POINts:MODE MANual", f"ACQuire:POINts {cfg.sample_count}",
                     "ACQuire:SRATe:MODE MANual", f"ACQuire:SRATe {cfg.sample_rate_hz:.17g}",
@@ -137,7 +142,7 @@ class MxoWaveformSource:
                     "TIMebase:REFerence 50",
                     f"TIMebase:HORizontal:POSition {cfg.window_seconds / 2 - cfg.pretrigger_seconds:.17g}",
                     "TRIGger:MODE NORMal", "TRIGger:MEVents:MODE SINGle",
-                    "ACQuire:SEGMented:STATe ON", "ACQuire:SEGMented:MAX OFF",
+                    "ACQuire:SEGMented:MAX OFF",
                     "FORMat:DATA REAL,64", "FORMat:BORDer LSBFirst",
                     "EXPort:WAVeform:SCOPe ALL"]
         commands.extend(f"CHANnel{channel}:STATe ON" for channel in cfg.channels)
@@ -215,6 +220,9 @@ class MxoWaveformSource:
 
     def capture(self, count, cancel_event):
         validate_count(count)
+        average = self.config.waveform_mode == "average"
+        if average and count != 1:
+            raise ValueError("MXO averaged capture returns one waveform per channel; request count=1.")
         if count > 16777215:
             raise ValueError("MXO acquisition count exceeds the instrument limit.")
         if self._scope is None:
@@ -222,10 +230,12 @@ class MxoWaveformSource:
         signals = {channel: [] for channel in self.config.channels}
         axis, headers, relative, dates = None, [], [], []
         metadata = {"instrument": self._identity, "visa_resource": self._resource_name, "requested_count": count,
+                    "waveform_mode": self.config.waveform_mode,
+                    "averaging_count_requested": self.config.averaging_count, "averaging_counts_confirmed": [],
                     "firmware": self._firmware,
                     "errors_before_configuration": list(self._startup_errors),
                     "voltage_reference": "probe_tip", "probe_scaling_applied": True,
-                    "timestamp_basis": "host_completion_anchored_instrument_relative",
+                    "timestamp_basis": "host_average_completion" if average else "host_completion_anchored_instrument_relative",
                     "channel_settings": self._channel_metadata, "cancelled": False}
         latest_ns = self._unix_time_ns()
 
@@ -242,23 +252,35 @@ class MxoWaveformSource:
             return batch()
         error = None
         try:
+            acquisitions = self.config.averaging_count if average else count
             self._write("ACQuire:HISTory:STATe OFF")
-            self._write(f"ACQuire:COUNt {count}")
+            self._write(f"ACQuire:COUNt {acquisitions}")
             self._sync()
             self._check_errors("acquisition count")
             actual_count = int(self._query("ACQuire:COUNt?"))
             segmented = self._boolean("ACQuire:SEGMented:STATe?")
             maximize = self._boolean("ACQuire:SEGMented:MAX?")
-            if actual_count != count or not segmented or maximize:
-                raise RuntimeError(f"MXO did not accept finite segmented acquisition: requested {count}, "
-                                   f"read count={actual_count}, segmented={segmented}, maximize={maximize}.")
+            mode = self._query("ACQuire:TYPE?").upper()
+            if (actual_count != acquisitions or segmented == average or maximize
+                    or mode not in (("AVER", "AVERAGE") if average else ("SAMP", "SAMPLE"))):
+                description = "averaged" if average else "finite segmented"
+                raise RuntimeError(f"MXO did not accept {description} acquisition: requested {acquisitions}, "
+                                   f"read count={actual_count}, mode={mode}, segmented={segmented}, maximize={maximize}.")
             metadata.update(configured_count=actual_count, segmented=segmented)
             self._channel_metadata = {str(channel): self._read_channel_metadata(channel)
                                       for channel in self.config.channels}
             metadata["channel_settings"] = self._channel_metadata
             self._check_errors("capture channel metadata")
+            if average:
+                # Clear previous waveform/statistics results before arming a new
+                # bias point. A stopped partial average must never reuse them.
+                self._write("DISPlay:CLR")
+                self._sync()
+                if int(self._query("ACQuire:AVERage?")) != 0:
+                    raise RuntimeError("MXO did not clear the previous averaging count before acquisition.")
+                self._check_errors("average reset")
             self._query("*ESR?")
-            self._emit(f"MXO {self._identity} arming {count} segmented acquisitions, "
+            self._emit(f"MXO {self._identity} arming {acquisitions} {'averaged' if average else 'segmented'} acquisitions, "
                        f"trigger={self.config.trigger_channel}, timeout={self.config.timeout_seconds:g} s",
                        event="mxo_arming", configured_count=actual_count, segmented=segmented,
                        trigger=self.config.trigger_channel, timeout_seconds=self.config.timeout_seconds)
@@ -277,39 +299,55 @@ class MxoWaveformSource:
                     break
                 status = int(self._query("*ESR?"))
                 if status & 60:
-                    self._check_errors("segmented acquisition")
-                    raise RuntimeError(f"MXO segmented acquisition reported event status {status}.")
+                    self._check_errors("acquisition")
+                    raise RuntimeError(f"MXO acquisition reported event status {status}.")
                 if status & 1:
                     break
                 cancel_event.wait(self._poll_seconds)
             latest_ns = self._unix_time_ns()
-            available = int(self._query("ACQuire:AVAilable?"))
+            if average:
+                confirmed = int(self._query("ACQuire:AVERage?"))
+                if not 0 <= confirmed <= acquisitions:
+                    raise ValueError(f"MXO reported invalid averaging count {confirmed} for request {acquisitions}.")
+                metadata["averaging_count_observed"] = confirmed
+                available = int(confirmed > 0)
+                if confirmed != acquisitions and not metadata["cancelled"] and error is None:
+                    error = f"MXO average contains {confirmed} of {acquisitions} requested acquisitions."
+                self._check_errors("average completion")
+            else:
+                confirmed = 1
+                available = int(self._query("ACQuire:AVAilable?"))
             metadata["available_count"] = available
             self._emit(f"MXO {self._identity} retained {available} of {count} requested acquisitions "
                        f"(cancelled={metadata['cancelled']}, error={error})",
                        event="mxo_acquired", requested_count=count, available_count=available,
+                       waveform_mode=self.config.waveform_mode,
+                       averaging_count_requested=self.config.averaging_count,
+                       averaging_count_observed=confirmed if average else None,
                        cancelled=metadata["cancelled"], error=error)
             if available < 0 or available > count:
                 raise RuntimeError(f"MXO returned {available} acquisitions for a request of {count}.")
             if available != count and not metadata["cancelled"] and error is None:
                 error = f"MXO retained {available} of {count} requested acquisitions; acquisition memory may be too small."
-            self._write("ACQuire:HISTory:STATe ON")
+            if not average:
+                self._write("ACQuire:HISTory:STATe ON")
             for index in range(1 - available, 1):
-                self._write(f"ACQuire:HISTory:CURRent {index}")
-                self._sync()
+                if not average:
+                    self._write(f"ACQuire:HISTory:CURRent {index}")
+                    self._sync()
                 frame, frame_headers = {}, {}
-                stamp = float(self._query("ACQuire:HISTory:TSRelative?"))
+                stamp = 0.0 if average else float(self._query("ACQuire:HISTory:TSRelative?"))
                 if (not math.isfinite(stamp) or stamp > 0 or
                         (relative and stamp <= relative[-1]) or latest_ns + stamp * 1e9 < 0):
                     raise ValueError("MXO history timestamps are invalid or out of order.")
-                date = self._query("ACQuire:HISTory:ISODate?").strip('"')
+                date = None if average else self._query("ACQuire:HISTory:ISODate?").strip('"')
                 for channel in signals:
                     header = self._query(f"CHANnel{channel}:DATA:HEADer?")
                     times = self._time_axis(header)
                     if axis is None:
                         axis = times
                     elif not np.array_equal(axis, times):
-                        raise ValueError("MXO channel/time axes changed during the segmented capture.")
+                        raise ValueError("MXO channel/time axes changed during the waveform capture.")
                     values = self._read_waveform(channel)
                     if values.shape != axis.shape or not np.isfinite(values).all():
                         raise ValueError(f"MXO channel {channel} returned an invalid waveform.")
@@ -319,8 +357,10 @@ class MxoWaveformSource:
                 for channel in signals:
                     signals[channel].append(frame[channel])
                 relative.append(stamp)
-                dates.append(date)
+                if date is not None:
+                    dates.append(date)
                 headers.append(frame_headers)
+                metadata["averaging_counts_confirmed"].append(confirmed)
             self._check_errors("waveform transfer")
             result = batch()
             if error:

@@ -30,6 +30,7 @@ class FakeScope:
         self.errors = deque()
         self.failures = {}
         self.acquisition_count = 0
+        self.acquisition_mode = "SAMP"
         self.segmented = True
         self.maximize = False
         self.user_unit = False
@@ -45,6 +46,10 @@ class FakeScope:
             self.index = int(command.rsplit(" ", 1)[1])
         if command.startswith("ACQuire:COUNt "):
             self.acquisition_count = int(command.rsplit(" ", 1)[1])
+        if command.startswith("ACQuire:TYPE "):
+            self.acquisition_mode = command.rsplit(" ", 1)[1].upper()
+        if command.startswith("ACQuire:SEGMented:STATe "):
+            self.segmented = command.endswith("ON")
 
     def query(self, command):
         assert self.read_termination == "\n"
@@ -59,6 +64,8 @@ class FakeScope:
             return self.errors.popleft() if self.errors else '0,"No error"'
         if command == "ACQuire:COUNt?":
             return str(self.acquisition_count)
+        if command == "ACQuire:TYPE?":
+            return self.acquisition_mode
         if command == "ACQuire:SEGMented:STATe?":
             return str(int(self.segmented))
         if command == "ACQuire:SEGMented:MAX?":

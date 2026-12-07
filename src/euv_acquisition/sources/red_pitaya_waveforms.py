@@ -17,6 +17,8 @@ from euv_acquisition.waveforms import WaveformBatch, WaveformCaptureError, valid
 class RedPitayaWaveformSource:
     def __init__(self, config, *, rp_api=None, clock=time.monotonic, unix_time_ns=time.time_ns,
                  sleep=time.sleep, adc_rate_hz=125_000_000.0, buffer_samples=16_384):
+        if config.waveform_mode != "individual":
+            raise ValueError("This Red Pitaya backend supports individual waveforms only; scope averaging requires MXO.")
         self.config, self._rp = config, rp_api
         self._clock, self._now_ns, self._sleep = clock, unix_time_ns, sleep
         self._buffer_samples = buffer_samples

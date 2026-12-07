@@ -305,8 +305,9 @@ without photodiode integration or dose calibration. A capture selects input
 channels, trigger channel or external trigger, sample rate, record length,
 pretrigger time, and a timeout. `WaveformBatch` preserves each selected channel
 as a separate `(shots, samples)` array with the actual time axis and timestamps.
-The HDF5 artifact uses the source's floating-point precision and no compression,
-averaging, or waveform reduction. Probe settings and instrument timing metadata
+The HDF5 artifact uses the source's floating-point precision and no compression
+or waveform reduction. Individual waveforms are the default; scope averaging is
+an explicit alternative described below. Probe settings and instrument timing metadata
 remain attached to the samples; scope probe scaling is applied only once.
 
 The existing Red Pitaya, Siglent, and simulator services advertise
@@ -384,6 +385,32 @@ Binary waveform transfers disable text newline detection while reading the IEEE
 block, then restore it for text queries, including after a transfer error. Raw
 little-endian float64 samples are preserved; embedded newline bytes in sample
 values must not end a USBTMC or VXI-11 transfer.
+
+For MXO scope averaging, set `waveform_mode: "average"` and a positive integer
+`averaging_count` in `WaveformCaptureConfig`; submit `waveform_start` with
+`count: 1`. Here `count` always means output waveform records per channel, while
+`averaging_count` means the number of triggered acquisitions contributing to each
+record. For example, `averaging_count: 500` acquires 500 triggers on the scope and
+downloads one averaged waveform per selected channel. Individual mode uses
+`waveform_mode: "individual"`, `averaging_count: 1`, and `count: 500` to retain
+all 500 separate waveforms. Averaging is currently implemented for MXO and the
+simulator; other backends reject it before contacting the instrument. MXO average
+requests currently support one output record per capture.
+
+The MXO average path disables fast segmentation, selects average acquisition,
+sets and verifies the requested count, clears the previous results and verifies
+zero contributors, then starts a fresh N-single capture. It downloads the current
+average once per channel without walking history. `ACQuire:AVERage?` supplies the
+confirmed number of contributing acquisitions. Each artifact retains
+`waveform_mode`, `averaging_count_requested`, and `averaging_counts_confirmed`
+(one integer per waveform record), alongside the original capture configuration.
+A successful average requires every confirmed count to equal the requested count.
+On cancellation or timeout, a nonempty partial average retains its actual count;
+zero or unconfirmed contributors cannot become a waveform. Average timestamps
+identify the host-observed acquisition completion, not individual trigger times.
+Samples remain uncompressed float64 values on MXO, but an averaged record cannot
+recover its individual contributing pulses. The simulator averages independent
+synthetic pulses using the same count and cancellation contract.
 
 The Red Pitaya backend supports both inputs simultaneously, a record of at most
 16384 samples, and the rates available from its 125 MHz ADC decimation factors.

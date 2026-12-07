@@ -20,6 +20,8 @@ class WaveformCaptureConfig:
     trigger_level_volts: float
     trigger_slope: str = "positive"
     timeout_seconds: float = 60.0
+    waveform_mode: str = "individual"
+    averaging_count: int = 1
 
     def __post_init__(self):
         channels = tuple(self.channels)
@@ -43,6 +45,11 @@ class WaveformCaptureConfig:
             raise ValueError("Trigger channel must be 1 through 4, or external.")
         if self.trigger_slope not in ("positive", "negative"):
             raise ValueError("Trigger slope must be positive or negative.")
+        if self.waveform_mode not in ("individual", "average"):
+            raise ValueError("Waveform mode must be individual or average.")
+        validate_count(self.averaging_count)
+        if self.waveform_mode == "individual" and self.averaging_count != 1:
+            raise ValueError("Individual waveforms require averaging_count=1.")
 
     @property
     def sample_count(self):
@@ -110,6 +117,31 @@ class WaveformCaptureError(RuntimeError):
         self.partial = partial
 
 
+def validate_averaging_metadata(batch, config, *, require_complete=False):
+    """Validate provenance and return the contributing count for each saved record."""
+    if config.waveform_mode == "individual":
+        if batch.metadata.get("waveform_mode", "individual") != "individual":
+            raise ValueError("An individual-waveform request returned averaged data.")
+        requested = batch.metadata.get("averaging_count_requested", 1)
+        confirmed = batch.metadata.get("averaging_counts_confirmed", [1] * batch.count)
+        if (isinstance(requested, bool) or not isinstance(requested, int) or requested != 1
+                or not isinstance(confirmed, list) or len(confirmed) != batch.count
+                or any(isinstance(n, bool) or not isinstance(n, int) or n != 1 for n in confirmed)):
+            raise ValueError("Individual waveforms contain inconsistent averaging counts.")
+        return [1] * batch.count
+    confirmed = batch.metadata.get("averaging_counts_confirmed")
+    requested = batch.metadata.get("averaging_count_requested")
+    if (batch.metadata.get("waveform_mode") != "average"
+            or isinstance(requested, bool) or not isinstance(requested, int) or requested != config.averaging_count
+            or not isinstance(confirmed, list) or len(confirmed) != batch.count
+            or any(isinstance(n, bool) or not isinstance(n, int)
+                   or not 1 <= n <= config.averaging_count for n in confirmed)):
+        raise ValueError("Averaged waveforms do not contain valid confirmed averaging counts.")
+    if require_complete and any(n != config.averaging_count for n in confirmed):
+        raise ValueError(f"Incomplete waveform average: requested {config.averaging_count}, confirmed {confirmed}.")
+    return confirmed
+
+
 class WaveformSource(Protocol):
     def open(self) -> None: ...
     def capture(self, count: int, cancel_event: threading.Event) -> WaveformBatch: ...
@@ -143,18 +175,34 @@ class SimulatedWaveformSource:
         axis = self.config.time_seconds
         signals = {c: [] for c in self.config.channels}
         stamps = []
+        confirmed = []
+        pulse = np.exp(-((axis - self.config.window_seconds * .2) / (self.config.window_seconds * .08)) ** 2)
         for shot in range(count):
             if cancel_event.is_set() or self._stop.is_set():
                 break
+            sums = {channel: np.zeros(len(axis), dtype=np.float64) for channel in signals}
+            acquired = 0
+            for _ in range(self.config.averaging_count):
+                if cancel_event.is_set() or self._stop.is_set():
+                    break
+                for channel in signals:
+                    sums[channel] += pulse * channel * .01 + rng.normal(0, .0001, len(axis))
+                acquired += 1
+                if self.shot_interval_seconds:
+                    cancel_event.wait(self.shot_interval_seconds)
+            if not acquired:
+                break
             for channel in signals:
-                pulse = np.exp(-((axis - self.config.window_seconds * .2) / (self.config.window_seconds * .08)) ** 2)
-                signals[channel].append((pulse * channel * .01 + rng.normal(0, .0001, len(axis))).astype(np.float32))
+                signals[channel].append((sums[channel] / acquired).astype(np.float32))
             stamps.append(self._now_ns())
-            if self.shot_interval_seconds:
-                cancel_event.wait(self.shot_interval_seconds)
+            confirmed.append(acquired)
         return WaveformBatch({c: np.asarray(v, dtype=np.float32).reshape(-1, len(axis)) for c, v in signals.items()},
                              axis, np.asarray(stamps, dtype=np.int64),
-                             {"simulated": True, "requested_count": count, "cancelled": len(stamps) < count,
+                             {"simulated": True, "requested_count": count,
+                              "cancelled": cancel_event.is_set() or self._stop.is_set() or len(stamps) < count,
+                              "waveform_mode": self.config.waveform_mode,
+                              "averaging_count_requested": self.config.averaging_count,
+                              "averaging_counts_confirmed": confirmed,
                               "voltage_reference": "instrument_input", "timestamp_basis": "host_observed"})
 
     def stop(self):
