@@ -42,7 +42,7 @@ def waveform_factory(backend, *, resource_name=None, selection_path=None):
     raise ValueError(f"Unsupported waveform backend {backend!r}.")
 
 
-def build_server(*, backend, spool, source_id, visa_resource=None, host="127.0.0.1", control_port=11762, artifact_port=11763):
+def build_server(*, backend, spool, source_id, visa_resource=None, host="127.0.0.1", control_port=11762, artifact_port=11763, logger=None):
     if not source_id or not source_id.strip():
         raise ValueError("A stable source ID is required.")
     factory = waveform_factory(backend, resource_name=visa_resource,
@@ -50,6 +50,7 @@ def build_server(*, backend, spool, source_id, visa_resource=None, host="127.0.0
     engine = CaptureEngine(_FiniteOnlySource(), SnapshotStore(spool), SpoolRepository(spool),
                            source_kind="red_pitaya" if backend == "red-pitaya" else backend, source_id=source_id)
     return AcquisitionServer(engine, ServiceConfig(host=host, control_port=control_port, artifact_port=artifact_port),
+                             logger=logger,
                              waveform_source_factory=factory,
                              waveform_instruments=factory if isinstance(factory, VisaWaveformSourceFactory) else None)
 
