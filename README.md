@@ -368,6 +368,19 @@ and bias association when importing a retained capture after a restart.
 
 MXO captures require an even record length of at least 1000 samples. Scope
 drivers verify the accepted sample rate and preserve the actual waveform timing.
+The MXO driver uses the legacy probe-unit queries on firmware such as 2.9.2.2;
+the newer channel-unit-override queries are used with the documented 2.11 command
+set and later. Both paths require voltage waveforms and preserve scope-applied
+probe scaling. Before arming, the driver verifies segmented mode, the requested
+acquisition count, and that maximum-memory acquisition is disabled. The normal
+segmented display shows the latest trace; the driver reads every retained history
+record and rejects an incomplete capture while preserving its complete waveforms.
+Instrument identity, configured count, and retained count are logged through the
+managed worker. Query failures include the exact SCPI command and instrument
+identity. Errors left queued by an earlier session are reported separately before
+configuration and included in waveform metadata; new configuration errors still
+fail the capture.
+
 The Red Pitaya backend supports both inputs simultaneously, a record of at most
 16384 samples, and the rates available from its 125 MHz ADC decimation factors.
 Its external trigger uses the hardware threshold when that board lacks adjustable

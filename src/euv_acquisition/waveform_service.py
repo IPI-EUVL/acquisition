@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
+import logging
 from pathlib import Path
 import signal
 import threading
@@ -27,7 +29,7 @@ class _FiniteOnlySource:
         pass
 
 
-def waveform_factory(backend, *, resource_name=None, selection_path=None):
+def waveform_factory(backend, *, resource_name=None, selection_path=None, log=None):
     if backend == "simulated":
         return SimulatedWaveformSource
     if backend == "red-pitaya":
@@ -35,7 +37,8 @@ def waveform_factory(backend, *, resource_name=None, selection_path=None):
         return RedPitayaWaveformSource
     if backend == "mxo":
         from euv_acquisition.sources.mxo import MxoWaveformSource
-        return VisaWaveformSourceFactory(MxoWaveformSource, resource_name=resource_name, selection_path=selection_path)
+        return VisaWaveformSourceFactory(partial(MxoWaveformSource, log=log),
+                                         resource_name=resource_name, selection_path=selection_path)
     if backend == "siglent":
         from euv_acquisition.sources.siglent_waveforms import SiglentWaveformSource
         return VisaWaveformSourceFactory(SiglentWaveformSource, resource_name=resource_name, selection_path=selection_path)
@@ -46,7 +49,8 @@ def build_server(*, backend, spool, source_id, visa_resource=None, host="127.0.0
     if not source_id or not source_id.strip():
         raise ValueError("A stable source ID is required.")
     factory = waveform_factory(backend, resource_name=visa_resource,
-                               selection_path=Path(spool) / "waveform-instrument.json")
+                               selection_path=Path(spool) / "waveform-instrument.json",
+                               log=None if logger is None else logger.log)
     engine = CaptureEngine(_FiniteOnlySource(), SnapshotStore(spool), SpoolRepository(spool),
                            source_kind="red_pitaya" if backend == "red-pitaya" else backend, source_id=source_id)
     return AcquisitionServer(engine, ServiceConfig(host=host, control_port=control_port, artifact_port=artifact_port),
@@ -65,6 +69,7 @@ def main(argv=None):
     parser.add_argument("--control-port", type=int, default=11762)
     parser.add_argument("--artifact-port", type=int, default=11763)
     args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO)
     server = build_server(**vars(args))
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())

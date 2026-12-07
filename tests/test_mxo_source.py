@@ -1,4 +1,8 @@
 import threading
+from collections import deque
+from functools import partial
+from types import SimpleNamespace
+from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -23,7 +27,13 @@ class FakeScope:
         self.unit = "V"
         self.rate = "100000000"
         self.points = "1000"
-        self.error = '0,"No error"'
+        self.errors = deque()
+        self.failures = {}
+        self.acquisition_count = 0
+        self.segmented = True
+        self.maximize = False
+        self.user_unit = False
+        self.override_unit = "V"
         self.headers = {}
         self.samples = {}
         self.on_esr = None
@@ -33,15 +43,25 @@ class FakeScope:
         self.commands.append(command)
         if command.startswith("ACQuire:HISTory:CURRent "):
             self.index = int(command.rsplit(" ", 1)[1])
+        if command.startswith("ACQuire:COUNt "):
+            self.acquisition_count = int(command.rsplit(" ", 1)[1])
 
     def query(self, command):
         self.commands.append(command)
+        if command in self.failures:
+            raise self.failures[command]
         if command == "*IDN?":
             return self.identity
         if command == "*OPC?":
             return "1"
         if command == "SYSTem:ERRor?":
-            return self.error
+            return self.errors.popleft() if self.errors else '0,"No error"'
+        if command == "ACQuire:COUNt?":
+            return str(self.acquisition_count)
+        if command == "ACQuire:SEGMented:STATe?":
+            return str(int(self.segmented))
+        if command == "ACQuire:SEGMented:MAX?":
+            return str(int(self.maximize))
         if command == "ACQuire:SRReal?":
             return self.rate
         if command == "ACQuire:POINts?":
@@ -61,13 +81,15 @@ class FakeScope:
                 return "AUTO"
             if command.endswith("ATTenuation:AUTO?") or command.endswith("ATTenuation:MANual?"):
                 return "50"
-            if command.endswith("UNIT?"):
+            if command.endswith("ADVanced:UNIT?"):
+                return self.override_unit
+            if command.endswith("ATTenuation:UNIT?"):
                 return self.unit
         if command.startswith("CHANnel"):
             channel = int(command[7])
             if command.endswith("DATA:HEADer?"):
                 return self.headers.get((self.index, channel), "-1e-6,8.99e-6,1000,1")
-            for suffix, value in (("UDUNit?", "0"), ("EATTenuation?", "1"),
+            for suffix, value in (("UDUNit?", str(int(self.user_unit))), ("EATTenuation?", "1"),
                                   ("EATScale?", "LIN"), ("SCALe?", "0.1"),
                                   ("OFFSet?", "0"), ("INVert?", "0"), ("COUPling?", "DC")):
                 if command.endswith(suffix):
@@ -219,14 +241,13 @@ def test_external_trigger_uses_analog_edge_commands():
     ("unit", "A", "requires volts"),
     ("rate", "50000000", "actual sample rate"),
     ("points", "2000", "record length"),
-    ("error", '-222,"Data out of range"', "rejected configuration"),
 ])
 def test_open_failure_is_explicit_and_closes_transport(attribute, value, match):
     scope = FakeScope()
     setattr(scope, attribute, value)
     manager = Manager(scope)
     device = MxoWaveformSource(config(), resource_name="TCPIP::mxo::INSTR", resource_manager_factory=lambda: manager)
-    with pytest.raises(ValueError if attribute != "error" else RuntimeError, match=match):
+    with pytest.raises(ValueError, match=match):
         device.open()
     assert scope.closed and manager.closed
 
@@ -252,3 +273,182 @@ def test_probe_settings_are_refreshed_for_each_bias_capture():
     before = scope.commands.count("PROBe1:SETup:ATTenuation:MODE?")
     device.capture(3, threading.Event())
     assert scope.commands.count("PROBe1:SETup:ATTenuation:MODE?") == before + 1
+
+
+@pytest.mark.parametrize("firmware", ["2.6", "2.9.2.2", "2.10.2.86"])
+def test_legacy_firmware_captures_all_50_segments_without_new_unit_queries(firmware, caplog):
+    scope = FakeScope(count=50)
+    scope.identity = f"Rohde&Schwarz,MXO44,123456,{firmware}"
+    for channel in (1, 2):
+        scope.failures[f"CHANnel{channel}:UDUNit?"] = TimeoutError("Unsupported query")
+        scope.failures[f"PROBe{channel}:SETup:ADVanced:UNIT?"] = TimeoutError("Unsupported query")
+    with caplog.at_level("INFO", logger="euv_acquisition.sources.mxo"):
+        device, scope, _manager = source(scope)
+        captured = device.capture(50, threading.Event())
+    assert captured.count == 50
+    assert captured.metadata["firmware"] == firmware
+    assert captured.metadata["configured_count"] == captured.metadata["available_count"] == 50
+    assert captured.metadata["segmented"]
+    assert captured.channels[1].shape == captured.channels[2].shape == (50, 1000)
+    for channel in (1, 2):
+        for index, values in enumerate(captured.channels[channel]):
+            np.testing.assert_array_equal(values, np.arange(1000) / 1000 + channel + (index - 49))
+        assert not captured.metadata["channel_settings"][str(channel)]["user_unit_override_supported"]
+        assert f"CHANnel{channel}:UDUNit?" not in scope.commands
+        assert f"PROBe{channel}:SETup:ATTenuation:UNIT?" in scope.commands
+    assert "arming 50 segmented acquisitions" in caplog.text
+    assert "retained 50 of 50" in caplog.text
+
+
+def test_legacy_firmware_still_requires_voltage_probe_units():
+    scope = FakeScope()
+    scope.identity = "Rohde&Schwarz,MXO44,123456,2.9.2.2"
+    scope.unit = "A"
+    with pytest.raises(ValueError, match="requires volts"):
+        source(scope)
+    assert scope.closed
+
+
+@pytest.mark.parametrize("unit", ["V", "A", "W"])
+def test_modern_firmware_checks_actual_override_units(unit):
+    scope = FakeScope()
+    scope.user_unit = True
+    scope.override_unit = unit
+    if unit != "V":
+        with pytest.raises(ValueError, match="requires volts"):
+            source(scope)
+        assert scope.closed
+    else:
+        device, scope, _manager = source(scope)
+        captured = device.capture(3, threading.Event())
+        assert captured.metadata["channel_settings"]["1"]["user_unit_override"]
+        assert captured.metadata["channel_settings"]["1"]["units"] == "V"
+    assert "PROBe1:SETup:ADVanced:UNIT?" in scope.commands
+
+
+@pytest.mark.parametrize("identity", ["Rohde&Schwarz,MXO44,123456", "Rohde&Schwarz,MXO44,123456,unknown"])
+def test_unknown_firmware_fails_explicitly_before_configuration(identity):
+    scope = FakeScope()
+    scope.identity = identity
+    with pytest.raises(ValueError, match="firmware capabilities"):
+        source(scope)
+    assert scope.closed
+    assert scope.commands == ["*IDN?"]
+
+
+def test_query_timeout_identifies_command_instrument_and_firmware():
+    scope = FakeScope()
+    scope.failures["PROBe1:SETup:ATTenuation:UNIT?"] = TimeoutError("VI_ERROR_TMO")
+    with pytest.raises(RuntimeError, match="PROBe1:SETup:ATTenuation:UNIT") as error:
+        source(scope)
+    assert scope.identity in str(error.value)
+    assert "VI_ERROR_TMO" in str(error.value)
+    assert scope.closed
+
+
+def test_prior_errors_are_reported_separately_from_new_configuration_errors(caplog):
+    scope = FakeScope()
+    old_error = '-113,"Undefined header;CHANnel2:UDUNit?"'
+    scope.errors.append(old_error)
+    with caplog.at_level("WARNING", logger="euv_acquisition.sources.mxo"):
+        device, scope, _manager = source(scope)
+    captured = device.capture(3, threading.Event())
+    assert captured.metadata["errors_before_configuration"] == [old_error]
+    assert "before configuration" in caplog.text and old_error in caplog.text
+    assert scope.commands.index("SYSTem:ERRor?") < scope.commands.index("STOP")
+
+
+def test_new_configuration_errors_are_not_ignored():
+    scope = FakeScope()
+    original_write = scope.write
+
+    def write(command):
+        original_write(command)
+        if command == "ACQuire:TYPE SAMPle":
+            scope.errors.append('-222,"Data out of range"')
+
+    scope.write = write
+    with pytest.raises(RuntimeError, match="rejected configuration") as error:
+        source(scope)
+    assert "Data out of range" in str(error.value)
+    assert scope.identity in str(error.value)
+    assert scope.closed
+
+
+@pytest.mark.parametrize("errors,match", [
+    (["invalid reply"], "Invalid MXO error reply"),
+    (['-222,"Data out of range"'] * 40, "error queue did not clear"),
+])
+def test_invalid_or_unending_error_queue_fails_with_bounded_queries(errors, match):
+    scope = FakeScope()
+    scope.errors.extend(errors)
+    with pytest.raises(RuntimeError, match=match):
+        source(scope)
+    assert scope.commands.count("SYSTem:ERRor?") <= 32
+    assert "STOP" not in scope.commands
+    assert scope.closed
+
+
+@pytest.mark.parametrize("command,reply", [
+    ("ACQuire:COUNt?", "1"),
+    ("ACQuire:SEGMented:STATe?", "0"),
+    ("ACQuire:SEGMented:MAX?", "1"),
+])
+def test_rejected_segment_configuration_does_not_arm_scope(command, reply):
+    device, scope, _manager = source()
+    original_query = scope.query
+
+    def query(value):
+        return reply if value == command else original_query(value)
+
+    scope.query = query
+    with pytest.raises(WaveformCaptureError, match="did not accept finite segmented acquisition") as error:
+        device.capture(50, threading.Event())
+    assert error.value.partial.count == 0
+    assert "SINGle;*OPC" not in scope.commands
+
+
+def test_service_forwards_scope_diagnostics_and_persists_all_50_waveforms(tmp_path, monkeypatch):
+    from euv_acquisition.sources import mxo
+    from euv_acquisition.waveform_service import build_server
+    from euv_acquisition.waveform_store import read_waveforms
+
+    scope = FakeScope(count=50)
+    scope.identity = "Rohde&Schwarz,MXO44,123456,2.9.2.2"
+    scope.errors.append('-113,"Undefined header;CHANnel2:UDUNit?"')
+    manager = Manager(scope)
+    monkeypatch.setattr(mxo, "MxoWaveformSource", partial(MxoWaveformSource,
+                        resource_manager_factory=lambda: manager, unix_time_ns=lambda: 1_000_000_000))
+    records = []
+    logger = SimpleNamespace(log=lambda message, **fields: records.append((message, fields)))
+    server = build_server(backend="mxo", spool=tmp_path, source_id="scope",
+                          visa_resource="TCPIP::mxo::INSTR", logger=logger)
+    identity = uuid4()
+    try:
+        server._waveforms.start(identity, config().to_dict(), 50)
+        server._waveforms._thread.join(5)
+        status = server._waveforms.status(identity)
+        assert status["state"] == "completed", status
+        manifest, path = server._waveforms.artifact(identity)
+        batch = read_waveforms(path, manifest=manifest)
+        assert batch.count == 50 and batch.channels[2].shape == (50, 1000)
+        np.testing.assert_array_equal(batch.channels[2][0], np.arange(1000) / 1000 + 2 - 49)
+        events = {fields["event"]: fields for _message, fields in records}
+        assert events["mxo_opened"]["firmware"] == "2.9.2.2"
+        assert events["mxo_prior_errors"]["level"] == "WARNING"
+        assert events["mxo_arming"]["configured_count"] == 50
+        assert events["mxo_acquired"]["available_count"] == 50
+        assert events["waveform_capture_finished"]["captured"] == 50
+        assert scope.closed and manager.closed
+    finally:
+        server.close()
+
+
+def test_logging_failure_does_not_interrupt_capture_or_cleanup():
+    def failed_log(*_args, **_kwargs):
+        raise OSError("Logger disconnected")
+
+    device, scope, manager = source(log=failed_log)
+    assert device.capture(3, threading.Event()).count == 3
+    device.close()
+    assert scope.closed and manager.closed
